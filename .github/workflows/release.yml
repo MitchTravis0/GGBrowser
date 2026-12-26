@@ -30,6 +30,6 @@ jobs:
         run: |
           $setup = "$env:RUNNER_TEMP\setup\GGBrowser-Setup.exe"
           $sum = (Get-FileHash $setup).Hash.ToLower()
-          "SHA-256 of ``GGBrowser-Setup.exe``: ``$sum``" | Set-Content notes.txt
-          gh release create $env:GITHUB_REF_NAME $setup --draft --verify-tag --title "GGBrowser $env:GITHUB_REF_NAME" --notes-file notes.txt
+          "SHA-256 of ``GGBrowser-Setup.exe``: ``$sum``" | Add-Content installer/release-notes.md
+          gh release create $env:GITHUB_REF_NAME $setup --draft --verify-tag --title "GGBrowser $env:GITHUB_REF_NAME" --notes-file installer/release-notes.md
           if ($LASTEXITCODE) { throw 'making the release failed' }

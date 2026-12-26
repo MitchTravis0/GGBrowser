@@ -1,7 +1,7 @@
 # Releases
 
 1. Raise `version` in `Cargo.toml` and run `cargo check`, which updates `Cargo.lock`.
-2. Commit, then push a tag such as `v0.1.0`.
+2. Describe what changed in `release-notes.md`. Commit, then push a tag such as `v0.1.0`.
 3. GitHub builds the setup file and makes a **draft** release with its checksum. Install it, look at it, then publish the draft.
 
 To build it here:
