@@ -283,22 +283,23 @@ fn find(path: &Path, who: Option<&Identity>, before: &Content) -> Option<(Identi
 }
 
 impl Waiting {
-    /// Finishes replacing, or brings the old one back. Never deletes the only complete one of the two.
-    fn end(&self, finish: bool, temporary: &mut [Temporary]) -> Result<(), String> {
+    /// Finishes replacing, or brings the old one back. Never deletes the only complete one of the two. Returns what is
+    /// worth saying although everything is settled.
+    fn end(&self, finish: bool, temporary: &mut [Temporary]) -> Result<Option<String>, String> {
         let Aside { from: place, at, who, content: before } = &self.old;
         let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let explain = |problem: Problem| format!("{} ({})", problem.explain(&name(place), &name(place)), at.display());
         if !exists(at) {
             // Either it never got that name, or everything is done.
-            return Ok(());
+            return Ok(None);
         }
         let Some((who, is_unchanged)) = find(at, Some(who), before) else {
             return Err(format!("{} is a different file now, so it was left alone.", at.display()));
         };
         let old = Aside { who, ..self.old.clone() };
         let keep = |why: &str| match old.keep() {
-            Ok(path) if path == *place => Ok(()),
-            Ok(path) => Err(format!("The old “{}” was kept as “{}”. {why}", name(place), name(&path))),
+            Ok(path) if path == *place => Ok(None),
+            Ok(path) => Ok(Some(format!("The old “{}” was kept as “{}”. {why}", name(place), name(&path)))),
             Err(problem) => Err(explain(problem)),
         };
         let remove = || {
@@ -307,7 +308,7 @@ impl Waiting {
                 return keep("It has changed since.");
             }
             match patiently(|| system::remove_unchanged(at, &old.who, before)) {
-                Ok(()) | Err(Problem::Gone) => Ok(()),
+                Ok(()) | Err(Problem::Gone) => Ok(None),
                 Err(problem) => Err(explain(problem)),
             }
         };
@@ -490,7 +491,7 @@ impl Left {
             }
         }
         // Everything is done then, and there is only something to say.
-        let notes = problems.len();
+        let mut notes = problems.len();
         #[cfg(windows)]
         for plan in self.plans.iter().chain(self.replacing.iter().map(|one| &one.old)) {
             if let Err(problem) = trash::tidy(plan) {
@@ -526,7 +527,13 @@ impl Left {
         }
         let before = problems.len();
         for one in &self.waiting {
-            problems.extend(one.end(finish, &mut self.temporary).err());
+            match one.end(finish, &mut self.temporary) {
+                Ok(note) => {
+                    notes += usize::from(note.is_some());
+                    problems.extend(note);
+                }
+                Err(problem) => problems.push(problem),
+            }
         }
         if problems.len() > before && self.waiting.iter().any(|one| !exists(&one.old.from)) {
             // The new one may be all there is.
@@ -767,6 +774,8 @@ mod tests {
                     At::Arrived if !is_rename => {
                         assert_eq!((there.as_str(), problems.len()), ("newer", usize::from(!finish)), "{case}");
                         assert_eq!(now(&base.join("file (2).txt")), (!finish).then_some("old".into()), "{case}");
+                        // Both are kept, and that is settled. The next start must not ask again.
+                        assert!(!lists.read_dir().unwrap().any(|_| true), "{case}");
                     }
                     At::Aside | At::Named | At::Arrived => {
                         assert_eq!(there, if finish { "newer" } else { "old" }, "{case}");

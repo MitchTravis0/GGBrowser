@@ -13,7 +13,7 @@ use ggb_bench::limited::{browse, make, me, random_rule, users};
 use ggb_bench::rng::Rng;
 use ggb_core::IndexBuilder;
 use ggb_platform::{Scanner, Walker};
-use ggb_service::access::{Rule, User};
+use ggb_service::access::{Rule, User, read_only_open_rules};
 
 struct Temp(PathBuf);
 
@@ -36,6 +36,8 @@ impl Drop for Temp {
 
 #[test]
 fn predicts_what_windows_lets_each_user_list() {
+    // With it, administrators can list everything. On GitHub it is on from the start.
+    read_only_open_rules().unwrap();
     let me = me();
     let users = users(&me).unwrap();
 

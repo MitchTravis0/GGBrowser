@@ -218,8 +218,14 @@ fn unreadable_folders_are_reported() {
     fs::write(private.join("secret"), "x").unwrap();
     fs::write(temp.0.join("public"), "x").unwrap();
     set_readable(&private, false);
+    // Administrators may be able to read everything, such as on GitHub.
+    let is_closed = fs::read_dir(&private).is_err();
     let (index, report) = scan_with(4, &temp.0);
     set_readable(&private, true);
+    if !is_closed {
+        eprintln!("not tested, because nothing is closed to this account");
+        return;
+    }
     assert_eq!(contents(&index, &temp.0), [item("private", true, 0), item("public", false, 1)].into());
     assert_eq!(report.denied, [private]);
 }

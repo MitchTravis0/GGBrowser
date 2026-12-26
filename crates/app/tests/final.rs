@@ -405,6 +405,7 @@ fn killed(way: &str) {
         let left = unfinished::left(&lists);
         assert!(aside == 0 || left.len() == 1);
         let finish = round.is_multiple_of(2);
+        let mut is_unsure = false;
         for left in left {
             let halfway = left.halfway().map(|one| (one.count, one.is_in_trash));
             assert_eq!(halfway, (aside > 0).then_some((aside, false)));
@@ -420,6 +421,7 @@ fn killed(way: &str) {
                 let path = PathBuf::from(problem.split_once(" is probably").expect(&problem).0);
                 assert!(is_ours(&path) && fs::metadata(&path).unwrap().len() == 0);
                 fs::remove_file(path).unwrap();
+                is_unsure = true;
             }
             let to = tree(&folder.to(""));
             for i in names {
@@ -433,6 +435,10 @@ fn killed(way: &str) {
             }
         }
         check_all(&folder, is_move);
+        // The list stays for that one. Now that it is gone, nothing is left to say.
+        for left in unfinished::left(&lists).into_iter().filter(|_| is_unsure) {
+            assert!(left.tidy().is_empty());
+        }
         assert!(!tree(&folder.to("")).keys().any(|name| name.contains(".ggb-")));
         // Killed before it wrote anything into its list.
         assert!(fs::read_dir(&lists).unwrap().all(|list| list.unwrap().metadata().unwrap().len() == 0));

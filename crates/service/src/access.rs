@@ -233,6 +233,11 @@ pub fn read_any_rule() -> io::Result<bool> {
     use_right(SE_BACKUP_NAME, true)
 }
 
+/// Takes it back. Some programs start others with this right already on.
+pub fn read_only_open_rules() -> io::Result<()> {
+    use_right(SE_BACKUP_NAME, false).map(|_| ())
+}
+
 /// Does `work` with the right to change how a whole drive is kept.
 pub(crate) fn managing_drives<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     // Without it, `work` says what is missing.
