@@ -1,0 +1,9 @@
+/target
+/.cargo/config.toml
+*.ggb
+*.tmp
+
+# Working documents, only on this PC
+/idea.md
+/notes.md
+/roadmap.md

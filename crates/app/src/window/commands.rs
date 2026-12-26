@@ -1,0 +1,432 @@
+//! Everything that can be done, for the list of actions and the menus.
+
+use super::*;
+use crate::setup::Job;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Do {
+    Open,
+    OpenInTab,
+    ShowInFolder,
+    Cut,
+    Copy,
+    Paste,
+    CopyAcross,
+    MoveAcross,
+    NewFolder,
+    Rename,
+    Delete,
+    DeleteForGood,
+    PinThis,
+    Undo,
+    Back,
+    Forward,
+    Up,
+    Home,
+    Refresh,
+    Pin,
+    NewTab,
+    CloseTab,
+    NextTab,
+    Split,
+    OtherSide,
+    Grid,
+    Preview,
+    SelectAll,
+    SortName,
+    SortSize,
+    SortDate,
+    Look,
+    Bin,
+    ForgetOpened,
+    SetUp,
+    RemoveSearch,
+}
+
+const ALL: [(Do, &str, &str); 36] = [
+    (Do::Open, "Open", "Enter"),
+    (Do::OpenInTab, "Open in a new tab", ""),
+    (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
+    (Do::Cut, "Cut", "Ctrl+X"),
+    (Do::Copy, "Copy", "Ctrl+C"),
+    (Do::Paste, "Paste", "Ctrl+V"),
+    (Do::CopyAcross, "Copy to the other side", ""),
+    (Do::MoveAcross, "Move to the other side", ""),
+    (Do::NewFolder, "New folder", "Ctrl+Shift+N"),
+    (Do::Rename, "Rename", "F2"),
+    (Do::Delete, "Delete", "Del"),
+    (Do::DeleteForGood, "Delete permanently…", "Shift+Del"),
+    (Do::PinThis, "Pin to the side bar", ""),
+    (Do::Undo, "Undo", "Ctrl+Z"),
+    (Do::Back, "Go back", "Alt+Left"),
+    (Do::Forward, "Go forward", "Alt+Right"),
+    (Do::Up, "Go to the folder above", "Alt+Up"),
+    (Do::Home, "Go to Home", ""),
+    (Do::Refresh, "Refresh", "F5"),
+    (Do::Pin, "Pin or unpin the open folder", "Ctrl+D"),
+    (Do::NewTab, "New tab", "Ctrl+T"),
+    (Do::CloseTab, "Close this tab", "Ctrl+W"),
+    (Do::NextTab, "Next tab", "Ctrl+Tab"),
+    (Do::Split, "Two folders side by side, on or off", "F4"),
+    (Do::OtherSide, "Go to the other side", "F6"),
+    (Do::Grid, "Show as grid or list", "Ctrl+G"),
+    (Do::Preview, "Preview, on or off", "Ctrl+P"),
+    (Do::SelectAll, "Select everything", "Ctrl+A"),
+    (Do::SortName, "Sort by name", "Ctrl+1"),
+    (Do::SortSize, "Sort by size", "Ctrl+2"),
+    (Do::SortDate, "Sort by date", "Ctrl+3"),
+    (Do::Look, "Light or dark look", ""),
+    (Do::Bin, "Open the Recycle Bin", ""),
+    (Do::ForgetOpened, "Forget the recently opened files", ""),
+    (Do::SetUp, "Set up or update search", ""),
+    (Do::RemoveSearch, "Remove search from this PC", ""),
+];
+
+/// The menu of a file, in groups.
+const MENU: [&[Do]; 5] = [
+    &[Do::Open, Do::OpenInTab, Do::ShowInFolder],
+    &[Do::Cut, Do::Copy, Do::Paste],
+    &[Do::CopyAcross, Do::MoveAcross],
+    &[Do::Rename, Do::Delete, Do::DeleteForGood],
+    &[Do::PinThis],
+];
+
+/// That of the space next to the files.
+const EMPTY_MENU: [&[Do]; 3] = [&[Do::NewFolder, Do::Paste], &[Do::SelectAll, Do::Refresh], &[Do::Pin]];
+
+/// Those that work everywhere, with their keys.
+const KEYS: [(Modifiers, Key, Do); 10] = [
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N, Do::NewFolder),
+    (Modifiers::COMMAND, Key::T, Do::NewTab),
+    (Modifiers::COMMAND, Key::W, Do::CloseTab),
+    (Modifiers::COMMAND, Key::Tab, Do::NextTab),
+    (Modifiers::COMMAND, Key::G, Do::Grid),
+    (Modifiers::COMMAND, Key::P, Do::Preview),
+    (Modifiers::NONE, Key::F4, Do::Split),
+    (Modifiers::NONE, Key::F5, Do::Refresh),
+    (Modifiers::NONE, Key::F6, Do::OtherSide),
+    (Modifiers::COMMAND, Key::D, Do::Pin),
+];
+
+/// The open list of actions.
+#[derive(Default)]
+pub(super) struct Finder {
+    text: String,
+    at: usize,
+}
+
+fn about(action: Do) -> (&'static str, &'static str) {
+    ALL.iter().find(|(one, ..)| *one == action).map_or(("", ""), |(_, name, key)| (name, key))
+}
+
+impl Window {
+    pub(super) fn can(&self, action: Do) -> bool {
+        let is_top = !self.asked.is_search() && self.place.is_none();
+        let is_free = !self.actions.busy();
+        let some = !self.selection.is_empty() && !is_top;
+        let one = || Some(self.shown()?.found.row(self.selection.one()?).is_dir);
+        match action {
+            Do::Open => self.selection.one().is_some(),
+            Do::OpenInTab | Do::PinThis => one() == Some(true),
+            Do::ShowInFolder => {
+                self.selection.one().is_some() && (self.asked.is_search() || is_top && one() == Some(false))
+            }
+            Do::Cut | Do::Copy | Do::Delete | Do::DeleteForGood => some,
+            Do::Rename => some && self.selection.one().is_some(),
+            Do::Paste | Do::NewFolder => is_free && self.place.is_some() && !self.asked.is_search(),
+            Do::CopyAcross | Do::MoveAcross => {
+                some && is_free && self.other_place().flatten().is_some_and(|other| Some(other) != self.place())
+            }
+            Do::Undo => is_free && self.actions.next_undo().is_some(),
+            Do::Back => !self.back.is_empty(),
+            Do::Forward => !self.forward.is_empty(),
+            Do::Up | Do::Pin => self.place.is_some(),
+            Do::CloseTab | Do::NextTab => self.tabs.len() > 1,
+            Do::OtherSide => self.other.is_some(),
+            Do::SelectAll => !self.is_welcome() && self.shown().is_some_and(|answer| !answer.found.is_empty()),
+            Do::SortName | Do::SortSize | Do::SortDate => !is_top,
+            Do::SetUp => self.setup.is_some(),
+            Do::RemoveSearch => self.can_remove_search(),
+            Do::ForgetOpened => !self.settings.recent().is_empty(),
+            Do::Home | Do::Refresh | Do::NewTab | Do::Split | Do::Grid | Do::Preview | Do::Look | Do::Bin => true,
+        }
+    }
+
+    pub fn run(&mut self, action: Do, ctx: &egui::Context) {
+        if !self.can(action) {
+            return;
+        }
+        match action {
+            Do::Open => self.enter(ctx),
+            Do::OpenInTab => self.new_tab(self.selected()),
+            Do::ShowInFolder => self.show_in_folder(),
+            Do::Cut => self.remember(true, ctx),
+            Do::Copy => self.remember(false, ctx),
+            Do::Paste => self.paste_now(ctx),
+            Do::CopyAcross => self.send_across(false, ctx),
+            Do::MoveAcross => self.send_across(true, ctx),
+            Do::NewFolder => self.start_folder(),
+            Do::Rename => self.start_naming(),
+            Do::Delete => self.delete(false, ctx),
+            Do::DeleteForGood => self.delete(true, ctx),
+            Do::PinThis => {
+                if let Some(path) = self.selected() {
+                    self.hint = Some(format!("Pinned “{}”.", short_name(&path)));
+                    self.settings.edit(Edit::Pin(path));
+                }
+            }
+            Do::Undo => self.undo(ctx),
+            Do::Back => self.go_back(),
+            Do::Forward => self.go_forward(),
+            Do::Up => self.go_up(),
+            Do::Home => self.open(None, None),
+            Do::Refresh => self.refresh(),
+            Do::Pin => self.pin_or_unpin(),
+            Do::NewTab => self.new_tab(self.place.clone()),
+            Do::CloseTab => self.close_tab(self.tab),
+            Do::NextTab => self.select_tab((self.tab + 1) % self.tabs.len()),
+            Do::Split => self.split(),
+            Do::OtherSide => self.go_to_other_side(),
+            Do::Grid => {
+                self.settings.edit(Edit::Grid(!self.settings.is_grid()));
+                self.reveal = Some(None);
+            }
+            Do::Preview => self.settings.edit(Edit::Preview(!self.settings.has_preview())),
+            Do::SelectAll => {
+                let count = self.shown().map_or(0, |answer| answer.found.len());
+                self.selection.all(count);
+            }
+            Do::SortName => self.sort_by(By::Name),
+            Do::SortSize => self.sort_by(By::Size),
+            Do::SortDate => self.sort_by(By::Modified),
+            Do::Look => self.change_look(ctx),
+            Do::Bin => {
+                if let Err(error) = open::show_trash() {
+                    self.hint = Some(format!("Can't open the {TRASH}: {error}"));
+                }
+            }
+            Do::SetUp => self.open_setup(Job::Install),
+            Do::RemoveSearch => self.open_setup(Job::Remove),
+            Do::ForgetOpened => {
+                self.settings.edit(Edit::ForgetOpened);
+                self.hint = Some("Forgot the recently opened files.".into());
+                self.refresh();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// For pictures of the window.
+    pub(super) fn run_by_name(&mut self, name: &str, ctx: &egui::Context) {
+        if let Some(file) = name.strip_prefix("select ") {
+            let row =
+                self.shown().and_then(|answer| (0..answer.found.len()).find(|row| answer.found.row(*row).name == file));
+            row.into_iter().for_each(|row| self.selection.only(row));
+        } else if let ("start setup", Some(setup), true) = (name, &mut self.setup, self.trial.is_some()) {
+            setup.start(Owner::default(), ctx);
+        } else if let ("say yes", Some(trial)) = (name, &self.trial) {
+            trial.answer(crate::setup::Answer::Yes);
+        } else if name == "All actions" {
+            self.finder = Some(Finder::default());
+        } else if let Some((action, ..)) = ALL.iter().find(|(_, one, _)| *one == name) {
+            // In the next frame, like a click. A box that opens after this one would lose the keys to the search.
+            self.pending = Some(*action);
+        }
+        ctx.request_repaint();
+    }
+
+    fn send_across(&mut self, is_move: bool, ctx: &egui::Context) {
+        let place = self.other_place().flatten().map(Path::to_owned);
+        let Some((chosen, place)) = self.chosen().zip(place) else { return };
+        self.naming = None;
+        self.problems.clear();
+        self.hint = None;
+        self.moving = None;
+        self.target = Some(place.clone());
+        self.actions.copy(chosen, place, is_move, ctx);
+    }
+
+    /// Without the key, so the clipboard was not read yet.
+    fn paste_now(&mut self, ctx: &egui::Context) {
+        let Some(clipboard) = &self.clipboard else { return self.paste(None, ctx) };
+        match clipboard.read() {
+            Ok(content) => {
+                let is_own_text = content.files.is_none()
+                    && self.to_copy.as_ref().is_some_and(|own| {
+                        content.text.as_ref().is_some_and(|text| text.replace("\r\n", "\n") == own.paths)
+                    });
+                if is_own_text {
+                    self.paste(None, ctx);
+                } else if content.files.is_none() && !content.is_unfinished {
+                    self.hint = Some("There are no files to paste.".into());
+                } else {
+                    self.paste_content(content, ctx);
+                }
+            }
+            Err(error) => self.hint = Some(format!("The clipboard can't be used right now: {error}")),
+        }
+    }
+
+    /// The keys that work whatever has the focus.
+    pub(super) fn command_keys(&mut self, ui: &mut Ui) {
+        let is_new = |ui: &Ui, key| ui.input(|input| input.events.iter().any(|event| is_new_press(event, key)));
+        let taken = |ui: &mut Ui, modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
+        if self.naming.is_some() {
+            return;
+        }
+        let new = is_new(ui, Key::K);
+        if taken(ui, Modifiers::COMMAND, Key::K) && new {
+            self.finder = Some(Finder::default());
+            return;
+        }
+        let new = is_new(ui, Key::Tab);
+        if taken(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab) && new {
+            self.select_tab((self.tab + self.tabs.len() - 1) % self.tabs.len());
+        }
+        for (modifiers, key, action) in KEYS {
+            let new = is_new(ui, key);
+            if taken(ui, modifiers, key) && new {
+                let ctx = ui.ctx().clone();
+                self.run(action, &ctx);
+            }
+        }
+    }
+
+    /// Returns what was chosen.
+    pub(super) fn menu(&self, ui: &mut Ui, is_file: bool) -> Option<Do> {
+        let mut chosen = None;
+        ui.set_min_width(230.0);
+        let mut is_first = true;
+        for group in if is_file { &MENU[..] } else { &EMPTY_MENU[..] } {
+            let group: Vec<_> = group.iter().copied().filter(|action| self.can(*action)).collect();
+            if group.is_empty() {
+                continue;
+            }
+            if !std::mem::take(&mut is_first) {
+                ui.separator();
+            }
+            for action in group {
+                let (name, key) = about(action);
+                if ui.add(Button::new(name).shortcut_text(key)).clicked() {
+                    chosen = Some(action);
+                    ui.close();
+                }
+            }
+        }
+        if is_first {
+            ui.label("Nothing to do here.");
+        }
+        chosen
+    }
+
+    /// The list of all actions, with a box to search in it.
+    pub(super) fn show_finder(&mut self, ctx: &egui::Context) {
+        let Some(mut finder) = self.finder.take() else { return };
+        let mut chosen = None;
+        let frame = theme::question(ctx).inner_margin(14.0);
+        let modal = egui::Modal::new(Id::unique("actions")).frame(frame).show(ctx, |ui| {
+            let colors = palette(ui);
+            ui.set_width(460.0);
+            let id = ui.unique_id();
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_role(egui::Role::Dialog);
+                node.set_modal();
+                node.set_label("All actions");
+            });
+            let step = ui.input_mut(|input| {
+                input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as isize
+                    - input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize
+            });
+            let new = ui.input(|input| input.events.iter().any(|event| is_new_press(event, Key::Enter)));
+            let enter = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) && new;
+            let hint = "What do you want to do?";
+            let edit = egui::TextEdit::singleline(&mut finder.text)
+                .hint_text(hint)
+                .font(FontId::proportional(16.0))
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY);
+            let edit = ui.add(edit);
+            edit.request_focus();
+            ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(hint));
+            if edit.changed() {
+                finder.at = 0;
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            let words: Vec<String> = finder.text.split_whitespace().map(str::to_lowercase).collect();
+            let found: Vec<_> = ALL
+                .iter()
+                .filter(|(action, name, _)| {
+                    let name = name.to_lowercase();
+                    words.iter().all(|word| name.contains(word)) && self.can(*action)
+                })
+                .collect();
+            finder.at = finder.at.saturating_add_signed(step).min(found.len().saturating_sub(1));
+            if found.is_empty() {
+                ui.label(egui::RichText::new("No action with that name").color(colors.muted));
+            }
+            ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (at, (action, name, key)) in found.into_iter().enumerate() {
+                    let (place, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::CLICK);
+                    let is_at = at == finder.at;
+                    response.widget_info(|| WidgetInfo::selected(egui::Role::ListBoxOption, true, is_at, *name));
+                    if is_at {
+                        ui.painter().rect_filled(place, 8.0, colors.selected);
+                        if step != 0 {
+                            ui.scroll_to_rect(place, None);
+                        }
+                        ui.ctx().accesskit_node_builder(edit.id, |node| {
+                            node.set_active_descendant(response.id.accesskit_id());
+                        });
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(place, 8.0, colors.hover);
+                    }
+                    let sides = (place.left() + GAP, place.right() - GAP);
+                    line(ui, place, sides, (*name).into(), colors.ink, false);
+                    line(ui, place, sides, (*key).into(), colors.muted, true);
+                    if response.clicked() || (enter && is_at) {
+                        chosen = Some(*action);
+                    }
+                }
+            });
+        });
+        let is_closed = modal.should_close();
+        if chosen.is_some() {
+            self.pending = chosen;
+        } else if !is_closed {
+            self.finder = Some(finder);
+        }
+        if self.finder.is_none() {
+            // The keys go back to the search box.
+            ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    /// Whether the list of actions is open.
+    pub fn is_finding(&self) -> bool {
+        self.finder.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_has_a_name_and_the_right_key() {
+        for action in MENU.iter().chain(&EMPTY_MENU).copied().flatten().chain(KEYS.iter().map(|(.., action)| action)) {
+            assert!(!about(*action).0.is_empty(), "{action:?}");
+        }
+        for (modifiers, key, action) in KEYS {
+            let shift = if modifiers.shift { "Shift+" } else { "" };
+            let text = if modifiers.is_none() { key.name().into() } else { format!("Ctrl+{shift}{}", key.name()) };
+            assert_eq!(about(action).1, text);
+        }
+    }
+}

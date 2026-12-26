@@ -1,0 +1,50 @@
+[package]
+name = "ggb-app"
+description = "The window: search and results."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# For tests: also trusts a service that this account runs without administrator rights. Never ship this.
+own-service = []
+
+[[test]]
+name = "service"
+required-features = ["own-service"]
+
+[dependencies]
+# Without "links", because nothing in the window opens web pages.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+ggb-core = { path = "../core" }
+ggb-platform = { path = "../platform" }
+ggb-service = { path = "../service" }
+
+[target.'cfg(windows)'.dependencies]
+# Only for the Recycle Bin, thumbnails and dragged files, which have no plain functions. eframe brings the same version.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+# For the number of our window. eframe brings the same version.
+raw-window-handle = "0.6"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time"] }
+
+[target.'cfg(not(windows))'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+# Only for thumbnails, which Windows makes itself. eframe brings the same version.
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
+
+[dev-dependencies]
+# Reads the window like a screen reader. eframe brings the same version.
+accesskit_consumer = "0.39"
+ggb-bench = { path = "../bench" }
+
+[target.'cfg(windows)'.dev-dependencies]
+# For a clipboard that only the tests use.
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

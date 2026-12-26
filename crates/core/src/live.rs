@@ -1,0 +1,518 @@
+//! Keeps an index up to date.
+//!
+//! A change says what a file is like now, not what happened to it. So applying one twice does no
+//! harm, and a change may already describe a later moment than the ones around it. Once the last
+//! change to every file has been applied, the index is the same as a fresh one.
+//!
+//! Between two calls of `apply`, a file's folder can be unknown, because the change that brings
+//! the folder hasn't come yet. Such a file and everything in it is *lost*: kept, but never found.
+
+use std::collections::HashMap;
+
+use hashbrown::HashTable;
+
+use crate::fold::fold_into;
+use crate::index::{BuildError, DIR, GONE, Index, LOST, NO_PARENT};
+
+/// What one file or folder is like now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// Identifies the file on its drive for as long as it exists, and is never used again.
+    pub file: u64,
+    /// One for each hard link. Empty if the file is gone. Only the first counts for a folder.
+    pub names: Vec<Name>,
+    pub size: u64,
+    /// Seconds since 1970, UTC.
+    pub modified: i64,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    /// The folder this name is in. `None` for the top of a drive.
+    pub folder: Option<u64>,
+    /// See `Entry::name`.
+    pub name: Vec<u8>,
+}
+
+/// An index that can change.
+///
+/// Changes add entries at the end and mark old ones as gone. `compact` removes those.
+pub struct Live {
+    index: Index,
+    /// The file each entry belongs to.
+    files: Vec<u64>,
+    /// Finds the entries of a file. Holds only IDs, because `files` has the rest.
+    by_file: HashTable<u32>,
+    /// Entries whose folder is unknown, with the folder they should be in. They have no parent.
+    waiting: HashMap<u32, u64>,
+    gone: usize,
+    shape: u64,
+}
+
+impl Live {
+    /// `files` gives the file of each entry. `waiting` lists entries that were given no parent only
+    /// because their folder, named here, wasn't found.
+    ///
+    /// # Panics
+    ///
+    /// If `files` doesn't have one item for each entry.
+    pub fn new(index: Index, files: Vec<u64>, waiting: &[(u32, u64)]) -> Self {
+        assert_eq!(index.len(), files.len(), "each entry needs a file");
+        let mut live = Self {
+            index,
+            files,
+            by_file: HashTable::new(),
+            waiting: waiting.iter().copied().collect(),
+            gone: 0,
+            shape: 0,
+        };
+        live.fill_table();
+        live.connect(false);
+        live
+    }
+
+    /// For searching. IDs keep their meaning until the next call of `compact`.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub(crate) fn files(&self) -> &[u64] {
+        &self.files
+    }
+
+    /// Entries whose folder is unknown, with that folder, in order.
+    pub(crate) fn waiting_entries(&self) -> Vec<(u32, u64)> {
+        let mut waiting: Vec<_> = self.waiting.iter().map(|(&id, &folder)| (id, folder)).collect();
+        waiting.sort_unstable();
+        waiting
+    }
+
+    /// The date of a folder, if there is an entry for it.
+    pub fn folder_date(&self, file: u64) -> Option<i64> {
+        self.folder(file).map(|id| self.index.modified(id))
+    }
+
+    /// The file an entry belongs to.
+    pub fn file(&self, id: u32) -> u64 {
+        self.files[id as usize]
+    }
+
+    /// Entries that exist, whether lost or not.
+    pub fn count(&self) -> usize {
+        self.index.len() - self.gone
+    }
+
+    /// Entries whose folder is unknown, not counting what is inside them.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Memory held, except for a little while files are waiting.
+    pub fn heap_bytes(&self) -> usize {
+        self.index.heap_bytes() + 8 * self.files.capacity() + self.by_file.allocation_size()
+    }
+
+    /// Applies changes. They can be in any order, except that the last one for a file counts.
+    ///
+    /// If there is an error, nothing was changed.
+    pub fn apply(&mut self, changes: &[Change]) -> Result<(), BuildError> {
+        self.check(changes)?;
+        let had_lost = !self.waiting.is_empty();
+        let mut folder_went = false;
+        for change in changes {
+            folder_went |= self.set(change);
+        }
+        if folder_went {
+            self.leave_gone_folders();
+        }
+        self.connect(had_lost);
+        Ok(())
+    }
+
+    /// Changes whenever something was added, removed, renamed or moved, or got another ID. A `Visible`
+    /// made before is void then. New sizes and dates don't count.
+    pub fn shape(&self) -> u64 {
+        self.shape
+    }
+
+    /// Whether enough entries are gone for `compact` to be worth its time.
+    pub fn should_compact(&self) -> bool {
+        self.gone > 10_000 && self.gone > self.index.len() / 8
+    }
+
+    /// Removes entries that are gone. This changes IDs, so older results and `Visible` are void.
+    pub fn compact(&mut self) {
+        if self.gone == 0 {
+            return;
+        }
+        self.shape += 1;
+        let index = &mut self.index;
+        let mut next = 0;
+        let new_ids: Vec<u32> = index
+            .flags
+            .iter()
+            .map(|flags| {
+                let id = next;
+                next += u32::from(flags & GONE == 0);
+                id
+            })
+            .collect();
+        // Everything moves towards the start, so this needs no second copy of the index.
+        let mut to = 0;
+        let (mut names, mut folded) = (0, 0);
+        for from in 0..new_ids.len() {
+            let name = index.name_at[from] as usize..index.name_at[from + 1] as usize;
+            let fold = index.folded_at[from] as usize..index.folded_at[from + 1] as usize;
+            if index.flags[from] & GONE != 0 {
+                continue;
+            }
+            index.name_at[to] = names as u32;
+            index.folded_at[to] = folded as u32;
+            index.names.copy_within(name.clone(), names);
+            index.folded.copy_within(fold.clone(), folded);
+            names += name.len();
+            folded += fold.len();
+            let parent = index.parents[from];
+            index.parents[to] = if parent == NO_PARENT { NO_PARENT } else { new_ids[parent as usize] };
+            index.sizes[to] = index.sizes[from];
+            index.modified[to] = index.modified[from];
+            index.flags[to] = index.flags[from];
+            self.files[to] = self.files[from];
+            to += 1;
+            // Entry `from + 1` still needs its start, so only write an end that is behind it.
+            if to <= from {
+                index.name_at[to] = names as u32;
+                index.folded_at[to] = folded as u32;
+            }
+        }
+        index.name_at[to] = names as u32;
+        index.folded_at[to] = folded as u32;
+        index.name_at.truncate(to + 1);
+        index.folded_at.truncate(to + 1);
+        index.names.truncate(names);
+        index.folded.truncate(folded);
+        index.parents.truncate(to);
+        index.sizes.truncate(to);
+        index.modified.truncate(to);
+        index.flags.truncate(to);
+        self.files.truncate(to);
+        self.waiting = self.waiting.iter().map(|(&id, &folder)| (new_ids[id as usize], folder)).collect();
+        self.gone = 0;
+        self.fill_table();
+    }
+
+    /// Refuses changes that can't be stored, so that `apply` never stops halfway.
+    fn check(&self, changes: &[Change]) -> Result<(), BuildError> {
+        let mut entries = self.index.len();
+        let mut bytes = self.index.folded.len().max(self.index.names.len());
+        for name in changes.iter().flat_map(|change| &change.names) {
+            if name.name.is_empty() || name.name.contains(&0) {
+                return Err(BuildError::BadName);
+            }
+            entries += 1;
+            // No character gets more than three times as long when folded.
+            bytes += 3 * name.name.len() + 1;
+        }
+        // The highest ID stands for "no parent".
+        if entries >= NO_PARENT as usize || bytes > u32::MAX as usize {
+            return Err(BuildError::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// Makes the entries of one file match a change, leaving new links to folders for `connect`.
+    /// Returns whether an entry of a folder went, which may have left others inside it.
+    fn set(&mut self, change: &Change) -> bool {
+        let mut old: Vec<u32> = self.entries(change.file).collect();
+        old.sort_unstable();
+        let mut folder_went = false;
+        if old.first().is_some_and(|&id| self.index.is_dir(id) != change.is_dir) {
+            for id in old.drain(..) {
+                folder_went |= self.remove(id);
+            }
+        }
+        let names = if change.is_dir { &change.names[..change.names.len().min(1)] } else { &change.names[..] };
+        let mut wanted: Vec<&Name> = Vec::with_capacity(names.len());
+        for name in names {
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
+        }
+
+        // Keep names that are still right, then those that only moved. The rest are made anew.
+        for moved in [false, true] {
+            wanted.retain(|want| {
+                let fits = |&id: &u32| self.index.name(id) == want.name && (moved || self.folder_of(id) == want.folder);
+                let Some(at) = old.iter().position(fits) else { return true };
+                let id = old.swap_remove(at);
+                if moved {
+                    self.put_in(id, want.folder);
+                }
+                self.index.sizes[id as usize] = change.size;
+                self.index.modified[id as usize] = change.modified;
+                false
+            });
+        }
+        for id in old {
+            folder_went |= self.remove(id);
+        }
+        for want in wanted {
+            self.push(change, want);
+        }
+        folder_went
+    }
+
+    fn push(&mut self, change: &Change, name: &Name) {
+        let index = &mut self.index;
+        let id = index.len() as u32;
+        make_room(&mut index.names, name.name.len());
+        index.names.extend_from_slice(&name.name);
+        make_room(&mut index.folded, 3 * name.name.len() + 1);
+        fold_into(&name.name, &mut index.folded);
+        index.folded.push(0);
+        let ends = (index.names.len() as u32, index.folded.len() as u32);
+        add(&mut index.name_at, ends.0);
+        add(&mut index.folded_at, ends.1);
+        add(&mut index.parents, NO_PARENT);
+        add(&mut index.sizes, change.size);
+        add(&mut index.modified, change.modified);
+        add(&mut index.flags, if change.is_dir { DIR } else { 0 });
+        add(&mut self.files, change.file);
+        let files = &self.files;
+        self.by_file.insert_unique(hash(change.file), id, |&id| hash(files[id as usize]));
+        self.put_in(id, name.folder);
+    }
+
+    /// Returns whether it was a folder.
+    fn remove(&mut self, id: u32) -> bool {
+        self.shape += 1;
+        let i = id as usize;
+        if let Ok(entry) = self.by_file.find_entry(hash(self.files[i]), |&other| other == id) {
+            entry.remove();
+        }
+        self.waiting.remove(&id);
+        self.index.parents[i] = NO_PARENT;
+        self.index.flags[i] = self.index.flags[i] & DIR | GONE;
+        self.gone += 1;
+        self.index.is_dir(id)
+    }
+
+    /// Takes an entry out of its folder. `connect` puts it in the new one.
+    fn put_in(&mut self, id: u32, folder: Option<u64>) {
+        self.shape += 1;
+        self.index.parents[id as usize] = NO_PARENT;
+        match folder {
+            Some(folder) => self.waiting.insert(id, folder),
+            None => self.waiting.remove(&id),
+        };
+    }
+
+    /// Entries still in a folder that went are moved to its new entry if it was renamed. If it is
+    /// really gone, they wait: a change that moves them, or something above them, is on its way.
+    fn leave_gone_folders(&mut self) {
+        for i in 0..self.index.len() {
+            let parent = self.index.parents[i];
+            if parent == NO_PARENT || self.index.flags[parent as usize] & GONE == 0 {
+                continue;
+            }
+            let folder = self.files[parent as usize];
+            // `connect` finds the new entry. Not here, because on a damaged drive that can be inside this one.
+            self.put_in(i as u32, Some(folder));
+        }
+    }
+
+    /// Puts waiting entries in their folders where possible, and works out what is lost.
+    fn connect(&mut self, had_lost: bool) {
+        for (id, folder) in self.waiting_entries() {
+            // Changes that describe different moments can put two folders inside each other. Then
+            // one waits, because following parents must always come to an end.
+            if let Some(parent) = self.folder(folder)
+                && !(self.index.is_dir(id) && self.index.is_at_or_in(parent, id))
+            {
+                self.index.parents[id as usize] = parent;
+                self.waiting.remove(&id);
+            }
+        }
+        if self.waiting.is_empty() {
+            // Dropping the memory matters after a large batch.
+            self.waiting = HashMap::new();
+            if !had_lost {
+                return;
+            }
+        }
+        for flags in &mut self.index.flags {
+            *flags &= !LOST;
+        }
+        if !self.waiting.is_empty() {
+            let found = self.index.visible(|folder| !self.waiting.contains_key(&folder));
+            for id in 0..self.index.len() as u32 {
+                let flags = &mut self.index.flags[id as usize];
+                if *flags & GONE == 0 && (!found.contains(id) || self.waiting.contains_key(&id)) {
+                    *flags |= LOST;
+                }
+            }
+        }
+    }
+
+    fn folder_of(&self, id: u32) -> Option<u64> {
+        let parent = self.index.parent(id).map(|parent| self.files[parent as usize]);
+        parent.or_else(|| self.waiting.get(&id).copied())
+    }
+
+    fn entries(&self, file: u64) -> impl Iterator<Item = u32> {
+        self.by_file.iter_hash(hash(file)).copied().filter(move |&id| self.files[id as usize] == file)
+    }
+
+    fn folder(&self, file: u64) -> Option<u32> {
+        self.entries(file).find(|&id| self.index.is_dir(id))
+    }
+
+    fn fill_table(&mut self) {
+        let files = &self.files;
+        self.by_file.clear();
+        self.by_file.reserve(files.len(), |&id| hash(files[id as usize]));
+        for (id, &file) in files.iter().enumerate() {
+            self.by_file.insert_unique(hash(file), id as u32, |&id| hash(files[id as usize]));
+        }
+    }
+}
+
+/// Files on a drive have numbers in a row, so mix them well.
+fn hash(file: u64) -> u64 {
+    let mut z = file.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn add<T>(values: &mut Vec<T>, value: T) {
+    make_room(values, 1);
+    values.push(value);
+}
+
+/// A full `Vec` would double, which is far too much memory for a few new files.
+fn make_room<T>(values: &mut Vec<T>, more: usize) {
+    if values.capacity() - values.len() < more {
+        values.reserve_exact(more + values.len() / 32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::index::{Entry, IndexBuilder};
+
+    fn change(file: u64, is_dir: bool, names: &[(u64, &str)]) -> Change {
+        let name = |&(folder, name): &(u64, &str)| Name {
+            folder: Some(folder).filter(|&folder| folder != 0),
+            name: name.as_bytes().to_vec(),
+        };
+        Change { file, names: names.iter().map(name).collect(), size: file * 10, modified: 0, is_dir }
+    }
+
+    fn folder(file: u64, parent: u64, name: &str) -> Change {
+        change(file, true, &[(parent, name)])
+    }
+
+    fn file(file: u64, parent: u64, name: &str) -> Change {
+        change(file, false, &[(parent, name)])
+    }
+
+    fn live(changes: &[Change]) -> Live {
+        let mut live = Live::new(IndexBuilder::default().finish().unwrap().0, Vec::new(), &[]);
+        live.apply(changes).unwrap();
+        live
+    }
+
+    /// Paths of everything that a search can find.
+    fn paths(live: &Live) -> Vec<String> {
+        let all = live.index().search(&"".parse().unwrap(), usize::MAX, &AtomicBool::new(false)).unwrap();
+        let mut paths: Vec<_> =
+            all.ids.iter().map(|&id| String::from_utf8(live.index().path(id, b'/')).unwrap()).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn renaming_and_moving_folders() {
+        let mut live = live(&[file(4, 3, "x"), folder(3, 2, "b"), folder(2, 1, "a"), folder(1, 0, "C:")]);
+        assert_eq!(paths(&live), ["C:", "C:/a", "C:/a/b", "C:/a/b/x"]);
+        live.apply(&[folder(2, 1, "longer name")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/longer name", "C:/longer name/b", "C:/longer name/b/x"]);
+        // Swap the two folders, and rename both.
+        live.apply(&[folder(2, 3, "in"), folder(3, 1, "out")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/out", "C:/out/in", "C:/out/x"]);
+        assert_eq!(live.count(), 4);
+        live.compact();
+        assert_eq!(paths(&live), ["C:", "C:/out", "C:/out/in", "C:/out/x"]);
+        assert_eq!((live.count(), live.index().len()), (4, 4));
+        live.apply(&[folder(3, 1, "o")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/o", "C:/o/in", "C:/o/x"]);
+    }
+
+    /// Only a damaged or crafted drive has a folder with two names. Following parents must still end.
+    #[test]
+    fn a_folder_inside_itself() {
+        let mut builder = IndexBuilder::default();
+        let entry = |name, parent| Entry { name, parent, size: 0, modified: 0, is_dir: true };
+        let top = builder.push(entry(b"C:", None)).unwrap();
+        let outer = builder.push(entry(b"a", Some(top))).unwrap();
+        builder.push(entry(b"b", Some(outer))).unwrap();
+        let mut live = Live::new(builder.finish().unwrap().0, vec![1, 2, 2], &[]);
+        live.apply(&[folder(2, 2, "b")]).unwrap();
+        assert_eq!(paths(&live), ["C:"]);
+        live.apply(&[folder(2, 1, "a")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/a"]);
+    }
+
+    #[test]
+    fn hard_links() {
+        let mut live =
+            live(&[folder(1, 0, "C:"), folder(2, 1, "a"), change(3, false, &[(1, "x"), (2, "x"), (2, "y")])]);
+        assert_eq!(paths(&live), ["C:", "C:/a", "C:/a/x", "C:/a/y", "C:/x"]);
+        live.apply(&[change(3, false, &[(2, "y"), (1, "z"), (1, "z")])]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/a", "C:/a/y", "C:/z"]);
+        live.apply(&[Change { size: 7, ..change(3, false, &[(2, "y"), (1, "z")]) }]).unwrap();
+        assert_eq!(live.index().search(&"size:7".parse().unwrap(), 9, &AtomicBool::new(false)).unwrap().total, 2);
+        live.apply(&[change(3, false, &[])]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/a"]);
+    }
+
+    #[test]
+    fn lost_until_the_folder_is_known() {
+        let mut live = live(&[folder(1, 0, "C:"), folder(3, 2, "b"), file(4, 3, "x")]);
+        assert_eq!((paths(&live), live.waiting()), (vec!["C:".to_string()], 1));
+        assert_eq!(live.index().visible(|_| true).count(), 1);
+        live.compact();
+        live.apply(&[folder(2, 1, "a")]).unwrap();
+        assert_eq!((paths(&live).len(), live.waiting()), (4, 0));
+        // The folder goes before we hear that something in it had been moved out.
+        live.apply(&[change(2, true, &[])]).unwrap();
+        assert_eq!(paths(&live), ["C:"]);
+        live.apply(&[folder(3, 1, "b")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/b", "C:/b/x"]);
+    }
+
+    #[test]
+    fn folders_inside_each_other() {
+        let mut live = live(&[folder(1, 0, "C:"), folder(2, 1, "a"), folder(3, 2, "b"), file(4, 3, "x")]);
+        live.apply(&[folder(2, 3, "a")]).unwrap();
+        assert_eq!((paths(&live), live.waiting()), (vec!["C:".to_string()], 1));
+        live.apply(&[folder(3, 1, "b")]).unwrap();
+        assert_eq!(paths(&live), ["C:", "C:/b", "C:/b/a", "C:/b/x"]);
+        live.apply(&[folder(3, 3, "b")]).unwrap();
+        assert_eq!(paths(&live), ["C:"]);
+    }
+
+    #[test]
+    fn a_bad_change_changes_nothing() {
+        let mut live = live(&[folder(1, 0, "C:")]);
+        for name in ["", "a\0b"] {
+            assert_eq!(live.apply(&[file(2, 1, "good"), file(3, 1, name)]), Err(BuildError::BadName));
+        }
+        assert_eq!(paths(&live), ["C:"]);
+    }
+}

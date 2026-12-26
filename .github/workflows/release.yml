@@ -1,0 +1,35 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+env:
+  RUST: "1.100.0"
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag and the version must agree
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version" }
+      - run: rustup toolchain install $env:RUST --profile minimal; rustup default $env:RUST
+      - run: .\installer\get-inno.ps1 -Folder "$env:RUNNER_TEMP\inno"
+      - run: .\installer\build.ps1 -Only programs -Out "$env:RUNNER_TEMP\setup"
+      # Signing the programs goes here, see installer/README.md.
+      - run: .\installer\build.ps1 -Only setup -Out "$env:RUNNER_TEMP\setup" -InnoSetup "$env:RUNNER_TEMP\inno\ISCC.exe"
+      # Signing the setup file goes here.
+      - name: Make a draft that a person publishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = "$env:RUNNER_TEMP\setup\GGBrowser-Setup.exe"
+          $sum = (Get-FileHash $setup).Hash.ToLower()
+          "SHA-256 of ``GGBrowser-Setup.exe``: ``$sum``" | Set-Content notes.txt
+          gh release create $env:GITHUB_REF_NAME $setup --draft --verify-tag --title "GGBrowser $env:GITHUB_REF_NAME" --notes-file notes.txt
+          if ($LASTEXITCODE) { throw 'making the release failed' }

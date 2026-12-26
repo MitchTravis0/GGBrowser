@@ -1,0 +1,32 @@
+//! The window. It asks the service, and knows nothing about drives itself.
+
+pub mod actions;
+pub mod clipboard;
+pub mod copy;
+#[cfg(not(windows))]
+mod copy_linux;
+#[cfg(windows)]
+mod copy_windows;
+pub mod destroy;
+pub mod drag;
+pub mod drives;
+pub mod folder;
+mod icons;
+pub mod jobs;
+pub mod measure;
+pub mod open;
+mod pictures;
+pub mod process;
+pub mod question;
+pub mod rename;
+#[cfg(windows)]
+mod rights;
+pub mod search;
+pub mod selection;
+pub mod settings;
+pub mod setup;
+mod text;
+mod theme;
+pub mod trash;
+pub mod unfinished;
+pub mod window;
