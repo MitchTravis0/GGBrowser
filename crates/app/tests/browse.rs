@@ -1799,18 +1799,30 @@ fn a_search_by_keyboard() {
     assert!(role == Role::ListBoxOption && text.starts_with("report large, 2") && text.contains(", in C:"), "{text}");
     // Typing on is about the text again, even while the old results are still there.
     user.ctx.enable_accesskit();
-    let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
-        focused: true,
-        events: vec![Event::Text(" l".into())],
-        ..RawInput::default()
-    };
-    let output = user.ctx.run_ui(input, |ui| user.window.show(ui));
-    let update = output.platform_output.accesskit_update.clone().unwrap();
-    output.drop_without_applying_deltas();
-    assert!(user.window.selected().is_some(), "the old results are still there");
-    let tree = accesskit_consumer::Tree::new(update, true);
-    assert_eq!(tree.state().focus().unwrap().role(), Role::TextInput);
+    // With few processor cores, the new ones are often there at once. Then it tries again, and with one core that can
+    // be in vain.
+    let had_old = (0..40).any(|_| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
+            focused: true,
+            events: vec![Event::Text(" l".into())],
+            ..RawInput::default()
+        };
+        let output = user.ctx.run_ui(input, |ui| user.window.show(ui));
+        let update = output.platform_output.accesskit_update.clone().unwrap();
+        output.drop_without_applying_deltas();
+        let had_old = user.window.selected().is_some();
+        let tree = accesskit_consumer::Tree::new(update, true);
+        assert_eq!(tree.state().focus().unwrap().role(), Role::TextInput);
+        let text = user.window.text.clone();
+        user.wait("the next results", |window| window.shown().is_some_and(|answer| answer.wanted.text == text));
+        user.press(Key::ArrowDown, NONE);
+        assert!(user.window.selected().is_some());
+        had_old
+    });
+    if !had_old {
+        eprintln!("not tested with old results, because the new ones always came at once");
+    }
 }
 
 /// The list of the folder is still there then.

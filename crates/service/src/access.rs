@@ -233,9 +233,11 @@ pub fn read_any_rule() -> io::Result<bool> {
     use_right(SE_BACKUP_NAME, true)
 }
 
-/// Takes it back. Some programs start others with this right already on.
+/// Takes it back, together with the right to write everywhere, which also allows part of what reading needs. Some
+/// programs start others with both already on.
 pub fn read_only_open_rules() -> io::Result<()> {
-    use_right(SE_BACKUP_NAME, false).map(|_| ())
+    use_right(SE_BACKUP_NAME, false)?;
+    use_right(SE_RESTORE_NAME, false).map(|_| ())
 }
 
 /// Does `work` with the right to change how a whole drive is kept.

@@ -36,7 +36,7 @@ impl Drop for Temp {
 
 #[test]
 fn predicts_what_windows_lets_each_user_list() {
-    // With it, administrators can list everything. On GitHub it is on from the start.
+    // With these, administrators can list more than the permissions say. On GitHub they are on from the start.
     read_only_open_rules().unwrap();
     let me = me();
     let users = users(&me).unwrap();
@@ -91,8 +91,10 @@ fn predicts_what_windows_lets_each_user_list() {
                     found
                 })
                 .unwrap();
-            let wrong: Vec<_> = predicted.symmetric_difference(&actual).take(5).collect();
-            assert!(wrong.is_empty(), "seed {seed}, {name}: {wrong:?}");
+            let leaked: Vec<_> = predicted.difference(&actual).take(2).collect();
+            assert!(leaked.is_empty(), "seed {seed}, {name}: shown but closed: {leaked:?}");
+            let missing: Vec<_> = actual.difference(&predicted).take(2).collect();
+            assert!(missing.is_empty(), "seed {seed}, {name}: open but not shown: {missing:?}");
             checks += 1;
             seen += actual.len();
             hidden += report.files + report.folders - actual.len();
