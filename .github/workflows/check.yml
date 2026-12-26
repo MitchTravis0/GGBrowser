@@ -19,7 +19,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets --features ggb-app/own-service -- -D warnings
       # GitHub runs everything as administrator, and this test must not.
-      - run: cargo test --locked --workspace -- --skip needs_an_administrator
+      - run: bash .github/test.sh -- --skip needs_an_administrator
+        shell: bash
       - run: .\installer\get-inno.ps1 -Folder "$env:RUNNER_TEMP\inno"
       - run: .\installer\build.ps1 -Trial -Out "$env:RUNNER_TEMP\setup" -InnoSetup "$env:RUNNER_TEMP\inno\ISCC.exe"
   linux:
@@ -31,4 +32,5 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: bash .github/test.sh
+        shell: bash
