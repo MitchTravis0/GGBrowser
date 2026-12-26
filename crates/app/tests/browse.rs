@@ -22,6 +22,7 @@ use ggb_app::search::{Found, Source};
 use ggb_app::setup::{Answer, Installer, Progress, StandIn};
 use ggb_app::trash::{self, Chosen};
 use ggb_app::unfinished::List;
+use ggb_app::updates::{self, Version};
 use ggb_app::window::{Do, Options, ROW, Window};
 use ggb_core::{By, Entry, IndexBuilder, Order};
 
@@ -2940,4 +2941,132 @@ fn dragging_with_other_programs() {
     user.frame(Vec::new());
     assert!(user.window.status().contains("because the window was busy"), "{}", user.window.status());
     assert_eq!(fs::read(right.join("a.txt")).unwrap(), b"other");
+}
+
+type Finds = Vec<io::Result<Option<updates::New>>>;
+
+fn with_updates(folder: &Path, updater: Arc<updates::StandIn>) -> User {
+    let mut user = User::new(None);
+    user.ctx = egui::Context::default();
+    user.window = Window::new(
+        Options {
+            source: Some(Source::Service(r"\\.\pipe\ggbrowser-not-there".into())),
+            folder: Some(folder.to_owned()),
+            lists: Some(folder.join("lists")),
+            settings: Some(folder.join("settings.txt")),
+            updates: Some(updater),
+            ..Options::default()
+        },
+        &user.ctx,
+    );
+    user.wait("the first list", |window| window.shown().is_some());
+    user
+}
+
+/// It asks once, goes online only if it may, and installs only on a click.
+#[test]
+fn updates_only_as_the_user_wants() {
+    let folder = Folder::new("updates");
+    let settings = folder.0.join("settings.txt");
+    let start_with = |change: &dyn Fn(&mut Finds)| {
+        let updater = updates::StandIn::new(Version(9, 0, 0), Duration::from_millis(30));
+        // Before the window is there, because it may look at once.
+        change(&mut updater.finds.lock().unwrap());
+        let updater = Arc::new(updater);
+        (with_updates(&folder.0, updater.clone()), updater)
+    };
+    let start = || start_with(&|_| {});
+    let unused = |updater: &updates::StandIn| updater.finds.lock().unwrap().len() == 1;
+    let available = format!("GGBrowser 9.0.0 is available. You have {}.", Version::ours());
+    let idle = |user: &mut User| {
+        for _ in 0..30 {
+            user.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let choose = |user: &mut User, action: &str| {
+        user.press(Key::K, CTRL);
+        user.type_text(action);
+        user.press(Key::Enter, NONE);
+        user.settle();
+    };
+
+    // Before there is an answer, nothing goes online. Typing still searches.
+    let (mut user, updater) = start();
+    idle(&mut user);
+    user.find_text("Turn on");
+    assert!(unused(&updater));
+    user.click_text("No, I'll check myself");
+    idle(&mut user);
+    assert!(user.see_text("Turn on").is_none() && unused(&updater));
+    drop(user);
+
+    // Not asked again. By hand it works all the same.
+    let (mut user, updater) = start();
+    idle(&mut user);
+    assert!(user.see_text("Turn on").is_none() && unused(&updater));
+    choose(&mut user, "check for updates");
+    user.find_text(&available);
+    // Saying no, then an error, after which it can be tried again.
+    updater.installs.lock().unwrap().extend([Err(io::Error::other("made-up")), Ok(false)]);
+    for status in ["The new version wasn't installed. Nothing was changed.", "Updating didn't work: made-up."] {
+        user.click_text("Install and reopen");
+        user.find_text("Getting GGBrowser 9.0.0…");
+        user.wait(status, |window| window.status() == status);
+    }
+    user.click_text("Later");
+    user.settle();
+    assert!(user.see_text(&available).is_none());
+    choose(&mut user, "check for updates");
+    let newest = format!("This is the newest version ({}).", Version::ours());
+    user.wait("the answer", |window| window.status() == newest);
+    updater.finds.lock().unwrap().push(Err(io::Error::other("made-up")));
+    choose(&mut user, "check for updates");
+    user.wait("the error", |window| window.status() == "Can't check for updates: made-up.");
+    choose(&mut user, "turn on automatic");
+    drop(user);
+
+    // It just looked, so not again today.
+    let (mut user, updater) = start();
+    idle(&mut user);
+    assert!(unused(&updater));
+    drop(user);
+    let set_checked = |time: i64| {
+        let text = fs::read_to_string(&settings).unwrap();
+        let lines = text.lines().filter(|line| !line.starts_with("checked "));
+        let text = lines.map(|line| format!("{line}\n")).collect::<String>() + &format!("checked {time}\n");
+        fs::write(&settings, text).unwrap();
+    };
+    // A day later, or if the clock was wrong. Skipping lasts, except for a newer one or when asked.
+    set_checked(1000);
+    let (mut user, _) = start();
+    user.find_text(&available);
+    user.click_text("Skip this version");
+    user.settle();
+    drop(user);
+    set_checked(i64::MAX / 2);
+    let (mut user, updater) = start();
+    idle(&mut user);
+    assert!(!unused(&updater) && user.see_text(&available).is_none());
+    drop(user);
+    set_checked(1000);
+    let (mut user, _) = start_with(&|finds| {
+        if let Some(Ok(Some(new))) = finds.last_mut() {
+            new.version = Version(9, 0, 1);
+        }
+    });
+    user.find_text(&available.replace("9.0.0", "9.0.1"));
+    drop(user);
+    set_checked(1000);
+    // Without a connection it says nothing, and doesn't try again at once.
+    let (mut user, updater) = start_with(&|finds| *finds = vec![Ok(None), Err(io::Error::other("made-up"))]);
+    idle(&mut user);
+    assert!(!user.window.status().contains("update"), "{}", user.window.status());
+    assert_eq!(updater.finds.lock().unwrap().len(), 1);
+    choose(&mut user, "turn off automatic");
+    drop(user);
+    set_checked(1000);
+    let (mut user, updater) = start();
+    idle(&mut user);
+    assert!(unused(&updater));
 }

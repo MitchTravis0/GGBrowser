@@ -38,6 +38,7 @@ use crate::setup::{Installer, Setup, StandIn};
 use crate::theme::{self, palette};
 use crate::trash::Chosen;
 use crate::unfinished::{self, Left, What};
+use crate::updates::{Updater, Updates};
 use crate::{process, text};
 
 mod carry;
@@ -45,6 +46,7 @@ mod commands;
 mod filters;
 mod sides;
 mod tiles;
+mod updates;
 mod welcome;
 
 use carry::Carry;
@@ -94,6 +96,8 @@ pub struct Options {
     pub setup: Option<Arc<dyn Installer>>,
     /// The same, if it is only a trial.
     pub trial: Option<Arc<StandIn>>,
+    /// How to get new versions. Without one, the window never asks about them.
+    pub updates: Option<Arc<dyn Updater>>,
     /// Names of actions to do first, for pictures.
     pub run: Vec<String>,
     pub measure: Option<Kind>,
@@ -224,6 +228,11 @@ pub struct Window {
     is_setting_up: bool,
     /// Whether that was decided already, which happens once.
     was_offered: bool,
+    updates: Option<Updates>,
+    /// When it last looked for a new version by itself.
+    looked_at: Option<Instant>,
+    /// The user wants to hear about it later.
+    is_update_later: bool,
     /// Chosen while drawing, and done afterwards.
     pending: Option<Do>,
     /// What is being dragged.
@@ -318,6 +327,9 @@ impl Window {
             finder: None,
             setup: options.setup.map(Setup::new),
             trial: options.trial,
+            updates: options.updates.map(Updates::new),
+            looked_at: None,
+            is_update_later: false,
             is_setting_up: false,
             was_offered: false,
             pending: None,
@@ -1648,6 +1660,7 @@ impl Window {
     /// What needs attention, and the box for a new name.
     fn messages(&mut self, ui: &mut Ui) {
         self.old_things(ui);
+        self.about_updates(ui);
         self.show_problems(ui);
         let Some(mut naming) = self.naming.take() else { return };
         let keep = match naming.show(ui, self.actions.busy()) {
@@ -1979,6 +1992,7 @@ impl Window {
         self.browser.set_in_front(in_front);
         self.with_other(|window| window.browser.set_in_front(in_front));
         self.drives.set_in_front(in_front);
+        self.follow_updates(ui.ctx());
         self.follow_setup();
         let colors = palette(ui);
         self.has_sidebar = ui.available_width() >= WITH_SIDEBAR;

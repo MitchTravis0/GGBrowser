@@ -7,6 +7,7 @@ use std::{fs, io};
 
 use crate::rename::moved;
 use crate::unfinished::{from_hex, hex};
+use crate::updates::Version;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Look {
@@ -28,6 +29,12 @@ struct Kept {
     no_preview: bool,
     /// Setting up search was offered, and the user has decided.
     is_welcomed: bool,
+    /// Whether to look for new versions by itself. `None` until the user has decided.
+    updates: Option<bool>,
+    /// When that last worked, in seconds since 1970.
+    checked: i64,
+    /// A version that the user doesn't want to hear about again.
+    skipped: Option<Version>,
     /// Files that were opened, the last one first, with the time in seconds since 1970.
     recent: Vec<(PathBuf, i64)>,
     /// Lines from a newer version of the app, which must not get lost.
@@ -44,6 +51,9 @@ pub enum Edit {
     Opened(PathBuf, i64),
     ForgetOpened,
     Welcomed,
+    Updates(bool),
+    Checked(i64),
+    Skip(Version),
     Up(PathBuf),
     Down(PathBuf),
     /// Something got another name.
@@ -71,6 +81,9 @@ impl Kept {
                 self.recent.truncate(RECENT);
             }
             Edit::Welcomed => self.is_welcomed = true,
+            Edit::Updates(by_itself) => self.updates = Some(*by_itself),
+            Edit::Checked(time) => self.checked = *time,
+            Edit::Skip(version) => self.skipped = Some(*version),
             Edit::ForgetOpened => self.recent.clear(),
             Edit::Up(path) => {
                 if let Some(at @ 1..) = at(&self.pins, path) {
@@ -100,6 +113,10 @@ impl Kept {
                 Some(("view", "grid")) => kept.is_grid = true,
                 Some(("view", "list")) => kept.is_grid = false,
                 Some(("welcomed", "yes")) => kept.is_welcomed = true,
+                Some(("updates", "automatic")) => kept.updates = Some(true),
+                Some(("updates", "manual")) => kept.updates = Some(false),
+                Some(("checked", time)) if let Ok(time) = time.parse() => kept.checked = time,
+                Some(("skip", version)) if let Some(version) = Version::read(version) => kept.skipped = Some(version),
                 Some(("preview", "on")) => kept.no_preview = false,
                 Some(("preview", "off")) => kept.no_preview = true,
                 Some(("opened", rest)) if let Some(opened) = read_opened(rest) => kept.recent.push(opened),
@@ -124,6 +141,15 @@ impl Kept {
         let mut text = format!("look {look}\nview {view}\npreview {preview}\n");
         if self.is_welcomed {
             text += "welcomed yes\n";
+        }
+        if let Some(by_itself) = self.updates {
+            text += if by_itself { "updates automatic\n" } else { "updates manual\n" };
+        }
+        if self.checked != 0 {
+            text += &format!("checked {}\n", self.checked);
+        }
+        if let Some(version) = self.skipped {
+            text += &format!("skip {version}\n");
         }
         for pin in &self.pins {
             // Some paths can't be written as text, and a name on Linux can have line ends.
@@ -204,6 +230,19 @@ impl Settings {
 
     pub fn is_welcomed(&self) -> bool {
         self.kept.is_welcomed
+    }
+
+    /// Whether to look for new versions by itself, if the user has decided.
+    pub fn updates(&self) -> Option<bool> {
+        self.kept.updates
+    }
+
+    pub fn checked(&self) -> i64 {
+        self.kept.checked
+    }
+
+    pub fn skipped(&self) -> Option<Version> {
+        self.kept.skipped
     }
 
     pub fn recent(&self) -> &[(PathBuf, i64)] {

@@ -4,6 +4,15 @@
 2. Describe what changed in `release-notes.md`. Commit, then push a tag such as `v0.1.0`.
 3. GitHub builds the setup file and makes a **draft** release with its checksum. Install it, look at it, then publish the draft.
 
+The draft has two files: `GGBrowser-Setup.exe`, and `update.txt`, by which installed versions recognise it. Pushing the tag again replaces a draft, but nothing public.
+
+## The key for updates
+
+Installed versions only accept an `update.txt` that is signed with our key. `update-key.txt` is its public half. The secret half is a secret of the repository, `GGB_UPDATE_KEY` (Settings, Secrets and variables, Actions).
+
+- **Keep a copy of the secret half offline.** Without it, nobody can update the versions that people have.
+- If someone else gets it, they still need to be able to publish a release here. Make a new one with `new-update-key.ps1` then, and tell people to install the next version by hand.
+
 To build it here:
 
 ```powershell

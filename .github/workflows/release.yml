@@ -18,12 +18,22 @@ jobs:
         run: |
           $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version" }
+      - name: The key for signing updates must be there
+        env:
+          GGB_UPDATE_KEY: ${{ secrets.GGB_UPDATE_KEY }}
+        run: if (-not $env:GGB_UPDATE_KEY) { throw "Add the secret GGB_UPDATE_KEY, see installer/README.md" }
       - run: rustup toolchain install $env:RUST --profile minimal; rustup default $env:RUST
       - run: .\installer\get-inno.ps1 -Folder "$env:RUNNER_TEMP\inno"
       - run: .\installer\build.ps1 -Only programs -Out "$env:RUNNER_TEMP\setup"
       # Signing the programs goes here, see installer/README.md.
       - run: .\installer\build.ps1 -Only setup -Out "$env:RUNNER_TEMP\setup" -InnoSetup "$env:RUNNER_TEMP\inno\ISCC.exe"
       # Signing the setup file goes here.
+      - name: Sign the update
+        # The tests use this one too.
+        shell: powershell
+        env:
+          GGB_UPDATE_KEY: ${{ secrets.GGB_UPDATE_KEY }}
+        run: .\installer\sign-update.ps1 -Setup "$env:RUNNER_TEMP\setup\GGBrowser-Setup.exe" -Version $env:GITHUB_REF_NAME.Substring(1) -Out "$env:RUNNER_TEMP\setup\update.txt"
       - name: Make a draft that a person publishes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -31,5 +41,7 @@ jobs:
           $setup = "$env:RUNNER_TEMP\setup\GGBrowser-Setup.exe"
           $sum = (Get-FileHash $setup).Hash.ToLower()
           "SHA-256 of ``GGBrowser-Setup.exe``: ``$sum``" | Add-Content installer/release-notes.md
-          gh release create $env:GITHUB_REF_NAME $setup --draft --verify-tag --title "GGBrowser $env:GITHUB_REF_NAME" --notes-file installer/release-notes.md
+          # An older draft for the same tag goes, but never something that is public.
+          if ((gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft) -eq "true") { gh release delete $env:GITHUB_REF_NAME --yes }
+          gh release create $env:GITHUB_REF_NAME $setup "$env:RUNNER_TEMP\setup\update.txt" --draft --verify-tag --title "GGBrowser $env:GITHUB_REF_NAME" --notes-file installer/release-notes.md
           if ($LASTEXITCODE) { throw 'making the release failed' }

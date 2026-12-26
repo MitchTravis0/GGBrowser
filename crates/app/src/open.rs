@@ -133,3 +133,17 @@ pub fn show_trash() -> io::Result<()> {
     std::thread::spawn(move || child.wait());
     Ok(())
 }
+
+/// Opens one of our own pages in the usual browser.
+pub fn web(address: &str) -> io::Result<()> {
+    assert!(address.starts_with("https://github.com/MitchTravis0/GGBrowser/"), "only our own pages");
+    let mut command = if cfg!(windows) {
+        let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+        std::process::Command::new(Path::new(&windows).join("explorer.exe"))
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let mut child = command.arg(address).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}

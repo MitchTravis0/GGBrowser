@@ -11,7 +11,7 @@ A file browser for Windows where search is instant and is the main way to get ar
 - **Browses** with tabs, two folders side by side, a preview, a picture grid, pinned folders and drives.
 - **Works on files:** copy, move, rename, new folder, Recycle Bin and dragging, also to and from Explorer, with undo where that is possible.
 - **Works from the keyboard.** Ctrl+K lists every action.
-- **Stays on your PC:** no account, no telemetry, no network use.
+- **Stays on your PC:** no account, no telemetry. It only goes online to look for updates, and only if you allow that.
 
 ## Install
 
@@ -24,6 +24,12 @@ Get-FileHash GGBrowser-Setup.exe
 ```
 
 To remove it, use Windows' list of installed apps. That also removes the search service and its lists of files. Your settings stay in `%LOCALAPPDATA%\GGBrowser`.
+
+## Updates
+
+The first start asks once whether to turn on automatic updates. Then GGBrowser asks GitHub once a day for the newest version, and tells you if there is one. Installing it takes one click and the permission that Windows asks for. If you say no, it never goes online by itself, and **Check for updates** in Ctrl+K looks when you want. You can change your mind there too.
+
+It sends nothing about you or your files, but as with any website, GitHub sees your internet address. The app only installs what is signed with the project's own key, and only newer versions. The search service never goes online.
 
 ## How search works
 

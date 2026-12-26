@@ -14,7 +14,7 @@ It **isn't signed yet**, so Windows says "unknown publisher" and may show "Windo
 - Browses with tabs, two folders side by side, a preview, a picture grid and pinned folders.
 - Copies, moves, renames and deletes, with undo where that is possible, and drags to and from Explorer.
 - Works from the keyboard: Ctrl+K lists every action.
-- No account, no telemetry, no network use.
+- No account and no telemetry. It only goes online to look for updates, and asks you once whether it may.
 
 The [README](https://github.com/MitchTravis0/GGBrowser#readme) lists the known limits.
 

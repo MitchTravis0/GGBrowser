@@ -59,6 +59,8 @@ Name: "{autodesktop}\{#SetupSetting("AppName")}"; Filename: "{app}\GGBrowser.exe
 
 [Run]
 Filename: "{app}\GGBrowser.exe"; Description: "Open GGBrowser"; Flags: postinstall nowait skipifsilent
+; After an update from the app, which has just been closed for it. Not as administrator.
+Filename: "{app}\GGBrowser.exe"; Flags: nowait runasoriginaluser skipifnotsilent; Check: IsUpdateFromApp
 
 [Code]
 var
@@ -77,6 +79,11 @@ end;
 function IsFirstTime: Boolean;
 begin
   Result := not HadApp and not HasService;
+end;
+
+function IsUpdateFromApp: Boolean;
+begin
+  Result := ExpandConstant('{param:REOPEN|0}') = '1';
 end;
 
 function InitializeSetup: Boolean;

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use ggb_app::search::Source;
-use ggb_app::{drives, folder, measure, process, setup, unfinished, window};
+use ggb_app::{drives, folder, measure, process, setup, unfinished, updates, window};
 
 const HELP: &str = "ggb-app [--folder FOLDER] [--search TEXT]
 
@@ -19,6 +19,7 @@ For testing:
   --measure start      close once the first results are drawn
   --measure use        type and scroll by itself, then close
   --try-setup          show how search is set up, without installing anything
+  --try-update         show how an update looks, without going online or installing anything
   --run ACTION         do this first, by its name in the list of actions; can be repeated
   --picture FILE.bmp   save what the window looks like, then close";
 
@@ -49,6 +50,11 @@ fn main() -> ExitCode {
             options.trial = Some(trial);
             continue;
         }
+        if arg == "--try-update" {
+            let trial = updates::StandIn::new(updates::Version(9, 0, 0), Duration::from_secs(2));
+            options.updates = Some(Arc::new(trial));
+            continue;
+        }
         let value = args.next();
         match (arg.as_str(), value) {
             ("--index", Some(value)) => options.source = Some(Source::File(value.into())),
@@ -69,6 +75,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     if options.setup.is_none() && options.source.is_none() && options.measure.is_none() && options.picture.is_none() {
         options.setup = Some(Arc::new(setup::Real));
+        options.updates = updates::Real::new().map(|real| Arc::new(real) as _);
     }
     process::no_disk_dialogs();
     #[cfg(windows)]

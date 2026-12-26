@@ -29,4 +29,5 @@ mod text;
 mod theme;
 pub mod trash;
 pub mod unfinished;
+pub mod updates;
 pub mod window;

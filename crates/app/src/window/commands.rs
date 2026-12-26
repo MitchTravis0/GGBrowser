@@ -41,9 +41,12 @@ pub enum Do {
     ForgetOpened,
     SetUp,
     RemoveSearch,
+    CheckUpdates,
+    UpdatesOn,
+    UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 36] = [
+const ALL: [(Do, &str, &str); 39] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
@@ -80,6 +83,9 @@ const ALL: [(Do, &str, &str); 36] = [
     (Do::ForgetOpened, "Forget the recently opened files", ""),
     (Do::SetUp, "Set up or update search", ""),
     (Do::RemoveSearch, "Remove search from this PC", ""),
+    (Do::CheckUpdates, "Check for updates", ""),
+    (Do::UpdatesOn, "Turn on automatic updates", ""),
+    (Do::UpdatesOff, "Turn off automatic updates", ""),
 ];
 
 /// The menu of a file, in groups.
@@ -147,6 +153,9 @@ impl Window {
             Do::SortName | Do::SortSize | Do::SortDate => !is_top,
             Do::SetUp => self.setup.is_some(),
             Do::RemoveSearch => self.can_remove_search(),
+            Do::CheckUpdates => self.can_check_updates(),
+            Do::UpdatesOn => self.updates.is_some() && self.settings.updates() != Some(true),
+            Do::UpdatesOff => self.updates.is_some() && self.settings.updates() != Some(false),
             Do::ForgetOpened => !self.settings.recent().is_empty(),
             Do::Home | Do::Refresh | Do::NewTab | Do::Split | Do::Grid | Do::Preview | Do::Look | Do::Bin => true,
         }
@@ -207,6 +216,9 @@ impl Window {
             }
             Do::SetUp => self.open_setup(Job::Install),
             Do::RemoveSearch => self.open_setup(Job::Remove),
+            Do::CheckUpdates => self.check_updates(true, ctx),
+            Do::UpdatesOn => self.update_by_itself(true, ctx),
+            Do::UpdatesOff => self.update_by_itself(false, ctx),
             Do::ForgetOpened => {
                 self.settings.edit(Edit::ForgetOpened);
                 self.hint = Some("Forgot the recently opened files.".into());
