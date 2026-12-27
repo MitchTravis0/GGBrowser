@@ -29,6 +29,8 @@ mod portal;
 pub mod process;
 pub mod question;
 pub mod rename;
+pub mod renames;
+pub mod renaming;
 #[cfg(windows)]
 mod rights;
 pub mod search;

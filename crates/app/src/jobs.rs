@@ -1,5 +1,6 @@
 //! Runs actions on another thread, one at a time, and remembers them for undo until the window is closed.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use crate::pack::{self, Order};
 use crate::packing;
 use crate::question::Question;
 use crate::rename::{Naming, name_of};
+use crate::renames::{self, Wish};
 use crate::text;
 use crate::trash::{self, Chosen, Trashed};
 use crate::unfinished::List;
@@ -29,6 +31,8 @@ use crate::unfinished::List;
 enum Done {
     Made(PathBuf, Identity),
     Renamed(Renamed),
+    /// Step by step.
+    RenamedMany(Vec<Renamed>),
     Trashed(Vec<Trashed>),
     /// And whether taking them back deletes them for good.
     Copied(Vec<Made>, bool),
@@ -42,6 +46,9 @@ pub enum Outcome {
     Unmade(Result<(), Problem>, PathBuf),
     Renamed(Result<Renamed, Problem>, PathBuf, String),
     RenameUndone(Result<(), Problem>, Renamed),
+    /// What went from where to where, step by step.
+    RenamedMany(Report, Vec<(PathBuf, PathBuf)>),
+    ManyUndone(Report, Vec<(PathBuf, PathBuf)>),
     Trashed(Report),
     Restored(Report),
     Copied(Report),
@@ -155,6 +162,7 @@ impl Actions {
         Some(match self.done.last()? {
             Done::Made(path, _) => format!("Remove the new folder “{}”", name_of(path)),
             Done::Renamed(done) => format!("Give “{}” its old name back", name_of(&done.from)),
+            Done::RenamedMany(_) => "Give the renamed things their old names back".into(),
             Done::Trashed(done) => match &done[..] {
                 [one] => format!("Bring “{}” back from the {TRASH}", name_of(&one.from)),
                 more => format!("Bring {} things back from the {TRASH}", more.len()),
@@ -227,6 +235,18 @@ impl Actions {
             (Outcome::Renamed(result, path, text), undo)
         });
         true
+    }
+
+    pub fn rename_many(&mut self, wishes: Vec<Wish>, ctx: &egui::Context) {
+        if self.busy() || wishes.is_empty() {
+            return;
+        }
+        self.start(ctx, "Renaming".into(), move |progress, show| {
+            let renames::Outcome { steps, done, problems, left } = renames::run(&wishes, progress, show);
+            let ways = steps.iter().map(|step| (step.from.clone(), step.to.clone())).collect();
+            let undo = (!steps.is_empty()).then_some(Done::RenamedMany(steps));
+            (Outcome::RenamedMany(Report { done, problems, left, skipped: 0 }, ways), undo)
+        });
     }
 
     pub fn trash(&mut self, chosen: Vec<Chosen>, ctx: &egui::Context) {
@@ -416,6 +436,16 @@ impl Actions {
                 // It can be tried again, for example after closing the program that has the file open.
                 let again = result.as_ref().is_err_and(Problem::may_pass).then(|| Done::Renamed(last.clone()));
                 (Outcome::RenameUndone(result, last), again)
+            }),
+            Some(Done::RenamedMany(steps)) => self.start(ctx, "Undoing".into(), move |progress, show| {
+                let mut ways: Vec<_> = steps.iter().map(|step| (step.to.clone(), step.from.clone())).collect();
+                ways.reverse();
+                let renames::Outcome { steps: again, done, problems, left } = renames::undo(steps, progress, show);
+                let is_back: HashSet<_> = done.iter().collect();
+                ways.retain(|(from, _)| is_back.contains(from));
+                let done = renames::last_places(&ways);
+                let undo = (!again.is_empty()).then_some(Done::RenamedMany(again));
+                (Outcome::ManyUndone(Report { done, problems, left, skipped: 0 }, ways), undo)
             }),
             Some(Done::Trashed(things)) => {
                 self.start(ctx, format!("Bringing back from the {TRASH}"), move |progress, show| {

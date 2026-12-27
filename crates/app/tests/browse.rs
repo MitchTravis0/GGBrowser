@@ -539,11 +539,9 @@ fn selecting_several() {
     user.press(Key::ArrowUp, SHIFT);
     assert_eq!(user.all_selected(), ["f0", "f1"]);
 
-    // Neither opens nor renames several.
+    // Doesn't open several.
     user.press(Key::Enter, NONE);
     assert!(user.window.status().starts_with("Select only one"));
-    user.press(Key::F2, NONE);
-    assert!(user.window.status().starts_with("Select only one") && user.window.naming().is_none());
     assert!(user.opened.lock().unwrap().is_empty());
 
     // The selection stays with its files.
@@ -2769,7 +2767,10 @@ fn dragging() {
     assert_eq!((all(&inner), left.join("a.txt").exists()), (String::new(), true));
 
     // Several, as a copy.
-    user.settle();
+    // The rows move when it is back in the list. A click before that would hit another one.
+    user.wait("the file in the list", |window| {
+        window.shown().is_some_and(|answer| (0..answer.found.len()).any(|row| answer.found.row(row).name == "a.txt"))
+    });
     user.click_text("c.txt");
     user.press(Key::ArrowDown, SHIFT);
     user.drag("d.txt", "inner", CTRL);
@@ -3893,4 +3894,96 @@ fn everyday_actions() {
     user.press(Key::C, CTRL | SHIFT);
     is_text(text(archive.join("one.txt")));
     assert!(desktop.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn renaming_many() {
+    use ggb_app::renaming::Way;
+    let folder = Folder::new("many");
+    let root = folder.0.clone();
+    for name in ["IMG_1.jpg", "IMG_2.jpg", "IMG_3.jpg", "z.txt"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let mut user = User::new(Some(root.clone()));
+    let open = |user: &mut User| {
+        user.press(Key::F2, NONE);
+        assert!(user.window.renaming().is_some());
+        user.frame(Vec::new());
+    };
+    user.click_text("IMG_1.jpg");
+    user.press(Key::ArrowDown, SHIFT);
+    user.press(Key::ArrowDown, SHIFT);
+
+    // Closing it does nothing.
+    open(&mut user);
+    user.press(Key::Escape, NONE);
+    assert!(user.window.renaming().is_none());
+    assert_eq!(user.window.status(), "Nothing was renamed.");
+
+    // Only with the keyboard. Enter does nothing as long as nothing would change.
+    open(&mut user);
+    user.press(Key::Enter, NONE);
+    user.frame(Vec::new());
+    user.type_text("img_");
+    user.press(Key::Tab, NONE);
+    user.type_text("Photo ");
+    user.frame(Vec::new());
+    let previews: Vec<_> = user.window.renaming().unwrap().previews().iter().map(|one| one.new.clone()).collect();
+    assert_eq!(previews, ["Photo 1.jpg", "Photo 2.jpg", "Photo 3.jpg"].map(|name| Some(name.into())));
+    let start = Instant::now();
+    while user.window.renaming().unwrap().ready() != Some(3) {
+        user.frame(Vec::new());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    user.press(Key::Enter, NONE);
+    user.finish("Gave 3 things new names.");
+    let photos = ["Photo 1.jpg", "Photo 2.jpg", "Photo 3.jpg"];
+    user.wait("the new names", |window| window.all_selected().iter().filter(|path| path.exists()).count() == 3);
+    assert_eq!(user.all_selected(), photos);
+
+    // They are still selected, so the next change can follow at once. This one exchanges names.
+    open(&mut user);
+    user.click_text("New names");
+    user.frame(Vec::new());
+    let question = user.window.renaming().unwrap();
+    assert_eq!(question.way, Way::Pattern);
+    question.pattern = "Photo {number}".into();
+    question.start = "2".into();
+    question.look();
+    user.wait("the button", |window| window.status() != "never" && window.all_selected().len() == 3);
+    let start = Instant::now();
+    while user.window.renaming().unwrap().ready() != Some(3) {
+        user.frame(Vec::new());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    user.click_text("Rename 3");
+    user.finish("Gave 3 things new names.");
+    assert_eq!(fs::read_to_string(root.join("Photo 4.jpg")).unwrap(), "IMG_3.jpg");
+    user.wait("the new names", |window| window.all_selected().iter().filter(|path| path.exists()).count() == 3);
+
+    // One undo for each time.
+    user.press(Key::Z, CTRL);
+    user.finish("Gave 3 things their old names back.");
+    assert_eq!(fs::read_to_string(root.join("Photo 1.jpg")).unwrap(), "IMG_1.jpg");
+    user.press(Key::Z, CTRL);
+    user.wait("the first names", |window| {
+        window
+            .shown()
+            .is_some_and(|answer| (0..answer.found.len()).any(|row| answer.found.row(row).name == "IMG_1.jpg"))
+    });
+    assert_eq!(user.names(), ["IMG_1.jpg", "IMG_2.jpg", "IMG_3.jpg", "z.txt"]);
+
+    // A name that is taken can't be chosen.
+    user.press(Key::A, CTRL);
+    open(&mut user);
+    let question = user.window.renaming().unwrap();
+    (question.way, question.pattern) = (Way::Pattern, "same".into());
+    question.look();
+    let start = Instant::now();
+    while user.window.renaming().unwrap().previews()[0].problem.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    user.find_text("3 names can't be used.");
+    user.press(Key::Enter, NONE);
+    assert!(user.window.renaming().is_some() && root.join("IMG_1.jpg").exists());
 }

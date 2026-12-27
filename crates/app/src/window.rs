@@ -46,6 +46,7 @@ use crate::trash::Chosen;
 use crate::unfinished::{self, Left, What};
 use crate::updates::{Updater, Updates};
 use crate::{process, text};
+use crate::{renames, renaming};
 
 mod carry;
 mod commands;
@@ -190,6 +191,8 @@ pub struct Window {
     /// The last key changed the text, so a screen reader should read that and not the list.
     is_typing: bool,
     seek: Option<Seek>,
+    /// Many things to select, once they are in the list.
+    seek_all: HashSet<PathBuf>,
     /// Open the best result when it is there, because Enter was pressed before.
     open_best: bool,
     /// Scroll so that the selected row shows, there if given.
@@ -229,6 +232,7 @@ pub struct Window {
     destroying: Option<destroy::Question>,
     extracting: Option<extracting::Question>,
     packing: Option<packing::Question>,
+    renaming: Option<renaming::Question>,
     /// What came of the first part of the same action, which went to the trash.
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
@@ -352,6 +356,8 @@ impl Window {
             destroying: None,
             extracting: None,
             packing: None,
+            renaming: None,
+            seek_all: HashSet::new(),
             first_part: None,
             closing: Closing::No,
             going: None,
@@ -687,7 +693,7 @@ impl Window {
     fn start_naming(&mut self) {
         self.hint = None;
         if self.selection.len() > 1 {
-            self.hint = Some("Select only one to rename it.".into());
+            self.rename_many();
             return;
         }
         let Some((answer, row)) = self.shown().zip(self.selection.one()) else { return };
@@ -701,6 +707,45 @@ impl Window {
         } else {
             self.naming = Some(Naming::new(path, is_dir));
         }
+    }
+
+    fn rename_many(&mut self) {
+        match self.chosen() {
+            Some(chosen) => {
+                self.naming = None;
+                self.problems.clear();
+                self.renaming = Some(renaming::Question::new(chosen, &self.ctx));
+            }
+            None => self.hint = Some(self.not_here("renamed")),
+        }
+    }
+
+    /// Shows the box for many new names.
+    fn ask_for_names(&mut self, ctx: &egui::Context) {
+        let Some(mut question) = self.renaming.take() else { return };
+        match question.show(ctx) {
+            (_, Some(wishes)) => self.actions.rename_many(wishes, ctx),
+            (extracting::Choice::Cancel, _) => self.hint = Some("Nothing was renamed.".into()),
+            _ => self.renaming = Some(question),
+        }
+    }
+
+    pub fn renaming(&mut self) -> Option<&mut renaming::Question> {
+        self.renaming.as_mut()
+    }
+
+    /// Goes on with the same things selected, under their new names.
+    fn renamed_many(&mut self, report: Report, ways: &[(PathBuf, PathBuf)], how: [&str; 2]) {
+        let how = how[usize::from(report.done.len() != 1)];
+        if report.done.is_empty() && report.problems.is_empty() {
+            self.hint = Some("Stopped. Nothing was renamed.".into());
+        } else {
+            self.tell(report, "Gave", how);
+        }
+        let hint = self.hint.take();
+        self.follow_renames(ways, false);
+        self.seek_all = renames::last_places(ways).into_iter().collect();
+        self.hint = hint;
     }
 
     /// Asks for the name of a new folder.
@@ -796,6 +841,10 @@ impl Window {
             Outcome::RenameUndone(Err(problem), done) => {
                 let why = problem.explain(&name_of(&done.to), &name_of(&done.from));
                 self.hint = Some(format!("Not undone. {why}"));
+            }
+            Outcome::RenamedMany(report, ways) => self.renamed_many(report, &ways, ["a new name", "new names"]),
+            Outcome::ManyUndone(report, ways) => {
+                self.renamed_many(report, &ways, ["its old name back", "their old names back"]);
             }
             Outcome::Trashed(report) | Outcome::CopyUndone(report) => {
                 self.tell(report, "Moved", &format!("to the {TRASH}"));
@@ -1006,6 +1055,7 @@ impl Window {
             || self.destroying.is_some()
             || self.extracting.is_some()
             || self.packing.is_some()
+            || self.renaming.is_some()
             || self.finder.is_some()
     }
 
@@ -1160,21 +1210,31 @@ impl Window {
 
     /// Keeps the open folder and the way back right after something got another name.
     fn follow_rename(&mut self, from: &Path, to: &Path, select: bool) {
-        let recent = self.settings.recent().iter().map(|(path, _)| path);
-        if self.settings.pins().iter().chain(recent).any(|path| path.starts_with(from)) {
-            self.settings.edit(Edit::Moved(from.into(), to.into()));
+        self.follow_renames(&[(from.into(), to.into())], select);
+    }
+
+    /// The same for several, one after the other.
+    fn follow_renames(&mut self, ways: &[(PathBuf, PathBuf)], select: bool) {
+        for (from, to) in ways {
+            let recent = self.settings.recent().iter().map(|(path, _)| path);
+            if self.settings.pins().iter().chain(recent).any(|path| path.starts_with(from)) {
+                self.settings.edit(Edit::Moved(from.clone(), to.clone()));
+            }
         }
-        self.follow_elsewhere(from, to);
-        sides::follow_spots(self.back.iter_mut().chain(&mut self.forward), from, to);
-        if let Some(place) = self.place.as_deref().and_then(|place| moved(place, from, to)) {
+        self.follow_elsewhere(ways);
+        sides::follow_spots(self.back.iter_mut().chain(&mut self.forward), ways);
+        if let Some(place) = self.place.as_deref().and_then(|place| sides::follow_all(place, ways)) {
             // The open folder itself, or one above it.
             let spot = self.spot();
-            let selected = spot.selected.and_then(|path| moved(&path, from, to));
+            let selected = spot.selected.map(|path| sides::follow_all(&path, ways).unwrap_or(path));
             self.go(Spot { wanted: Wanted { place: Some(place), ..spot.wanted }, selected, ..spot });
             return;
         }
-        if select && (self.asked.is_search() || self.place.as_deref() == to.parent()) {
-            self.seek = Some(Seek { path: to.into(), reveal: true });
+        if select
+            && let [(_, to)] = ways
+            && (self.asked.is_search() || self.place.as_deref() == to.parent())
+        {
+            self.seek = Some(Seek { path: to.clone(), reveal: true });
         }
         // Shows it without waiting for the next look.
         self.refresh();
@@ -2075,6 +2135,15 @@ impl Window {
         let before = std::mem::take(&mut self.selection);
         let is_first = self.is_resorted && self.shown().is_some_and(|answer| answer.wanted == self.asked);
         let Some(found) = self.shown().map(|answer| &answer.found) else { return };
+        if !self.seek_all.is_empty() {
+            let all = Selection::new((0..found.len()).filter(|row| self.seek_all.contains(&found.path(*row))), None);
+            // The service can be a moment behind.
+            if !all.is_empty() {
+                self.seek_all.clear();
+                self.selection = all;
+                return;
+            }
+        }
         let sought = self.seek.as_ref().and_then(|seek| found.row_of(&seek.path));
         self.selection = match (sought, old) {
             (Some(row), _) => Selection::new([row], Some(row)),
@@ -2365,6 +2434,7 @@ impl Window {
         self.ask_to_delete(&ctx);
         self.ask_about_archives(&ctx);
         self.ask_to_pack(&ctx);
+        self.ask_for_names(&ctx);
         self.carry_on(ui);
         if self.pending.is_some() {
             ctx.request_repaint();
@@ -2686,7 +2756,7 @@ fn draw_title(ui: &Ui, header: Rect, (left, right): (f32, f32), title: &str, by:
 }
 
 /// One line of text, cut off with "…" where the column ends.
-fn line(ui: &Ui, row: Rect, (left, right): (f32, f32), text: String, color: Color32, to_the_right: bool) {
+pub(crate) fn line(ui: &Ui, row: Rect, (left, right): (f32, f32), text: String, color: Color32, to_the_right: bool) {
     let mut job = LayoutJob::simple_singleline(text, FontId::proportional(TEXT), color);
     job.wrap = TextWrapping::truncate_at_width((right - left).max(0.0));
     let text = ui.painter().layout_job(job);

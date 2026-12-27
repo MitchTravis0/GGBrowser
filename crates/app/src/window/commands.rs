@@ -179,8 +179,7 @@ impl Window {
                 self.selection.one().is_some() && (self.asked.is_search() || is_top && one() == Some(false))
             }
             Do::Copy => some,
-            Do::Cut | Do::Delete | Do::DeleteForGood => some && !is_inside,
-            Do::Rename => some && !is_inside && self.selection.one().is_some(),
+            Do::Cut | Do::Rename | Do::Delete | Do::DeleteForGood => some && !is_inside,
             Do::Paste | Do::NewFolder => is_free && !is_inside && self.place.is_some() && !self.asked.is_search(),
             Do::CopyAcross | Do::MoveAcross => {
                 some && is_free
@@ -349,6 +348,9 @@ impl Window {
             setup.start(Owner::default(), ctx);
         } else if let ("say yes", Some(trial)) = (name, &self.trial) {
             trial.answer(crate::setup::Answer::Yes);
+        } else if let (Some(pattern), Some(question)) = (name.strip_prefix("rename to "), &mut self.renaming) {
+            (question.way, question.pattern) = (renaming::Way::Pattern, pattern.into());
+            question.look();
         } else if name == "All actions" {
             self.finder = Some(Finder::default());
         } else if let Some((action, ..)) = ALL.iter().find(|(_, one, _)| *one == name) {

@@ -99,12 +99,17 @@ pub(super) struct Tab {
 }
 
 /// Something in a path that was renamed or moved.
-pub(super) fn follow_spots<'a>(spots: impl Iterator<Item = &'a mut Spot>, from: &Path, to: &Path) {
+pub(super) fn follow_spots<'a>(spots: impl Iterator<Item = &'a mut Spot>, ways: &[(PathBuf, PathBuf)]) {
     for spot in spots {
         for path in [&mut spot.wanted.place, &mut spot.selected].into_iter().flatten() {
-            *path = moved(path, from, to).unwrap_or_else(|| std::mem::take(path));
+            *path = follow_all(path, ways).unwrap_or_else(|| std::mem::take(path));
         }
     }
+}
+
+/// Where something is after these got other names one after the other, if that made a difference.
+pub(super) fn follow_all(path: &Path, ways: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    ways.iter().fold(None, |now, (from, to)| moved(now.as_deref().unwrap_or(path), from, to).or(now))
 }
 
 impl Window {
@@ -250,16 +255,16 @@ impl Window {
     }
 
     /// For what isn't on this side.
-    pub(super) fn follow_elsewhere(&mut self, from: &Path, to: &Path) {
+    pub(super) fn follow_elsewhere(&mut self, ways: &[(PathBuf, PathBuf)]) {
         for kept in self.tabs.iter_mut().flat_map(|tab| [Some(&mut tab.active), tab.other.as_mut()]).flatten() {
             let spots = kept.back.iter_mut().chain(&mut kept.forward).chain([&mut kept.spot]);
-            follow_spots(spots, from, to);
+            follow_spots(spots, ways);
         }
         self.with_other(|window| {
-            follow_spots(window.back.iter_mut().chain(&mut window.forward), from, to);
-            if window.place.as_deref().is_some_and(|place| moved(place, from, to).is_some()) {
+            follow_spots(window.back.iter_mut().chain(&mut window.forward), ways);
+            if window.place.as_deref().is_some_and(|place| follow_all(place, ways).is_some()) {
                 let mut spot = window.spot();
-                follow_spots([&mut spot].into_iter(), from, to);
+                follow_spots([&mut spot].into_iter(), ways);
                 window.go(spot);
             } else {
                 window.browser.open(window.place.clone());

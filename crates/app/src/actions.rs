@@ -82,6 +82,20 @@ impl Problem {
         }
     }
 
+    /// The same once more. Errors of the system can't be copied, but their text can.
+    pub(crate) fn again(&self) -> Self {
+        match self {
+            Self::BadName(why) => Self::BadName(why),
+            Self::Gone => Self::Gone,
+            Self::InUse => Self::InUse,
+            Self::NotAllowed => Self::NotAllowed,
+            other => Self::Other(io::Error::other(match other {
+                Self::Other(error) => error.to_string(),
+                other => other.explain("", ""),
+            })),
+        }
+    }
+
     /// Whether the same thing can work later.
     pub fn may_pass(&self) -> bool {
         matches!(self, Self::Taken | Self::InUse | Self::NotAllowed | Self::NoPlace | Self::Other(_))
