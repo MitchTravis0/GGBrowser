@@ -2045,6 +2045,8 @@ fn side_bar() {
     user.click_text("Dark look");
     user.frame(Vec::new());
     assert!(user.ctx.global_style().visuals.dark_mode);
+    // Closing waits until it is saved.
+    drop(user);
     let mut user = with_settings(&two, &settings);
     assert!(user.ctx.global_style().visuals.dark_mode);
     assert!(buttons(&mut user).contains("new name"));
