@@ -633,6 +633,19 @@ pub fn left(folder: &Path) -> Vec<Left> {
 mod tests {
     use super::*;
 
+    /// The only list there. On Linux, a program that another test starts at that moment shares our locks for an
+    /// instant, so it can still look as if it were in use.
+    fn one_left(lists: &Path) -> Left {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(one) = left(lists).pop() {
+                return one;
+            }
+            assert!(start.elapsed().as_secs() < 5, "nothing is left over");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// Ended right after the old file went to the trash. Then both ways out.
     #[test]
     #[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
@@ -663,7 +676,7 @@ mod tests {
                 }
                 drop(list);
 
-                let left = left(&lists).pop().unwrap();
+                let left = one_left(&lists);
                 assert_eq!((left.what, left.halfway().map(|one| one.path)), (What::Move, Some(&*path)));
                 let problems = if finish { left.tidy() } else { left.bring_back() };
                 let now = |path: &Path| fs::read_to_string(path).ok();
@@ -753,7 +766,7 @@ mod tests {
                 }
                 drop(list);
 
-                let left = left(&lists).pop().unwrap();
+                let left = one_left(&lists);
                 let is_halfway = !matches!(state, At::NotYet | At::Done);
                 assert_eq!(left.halfway().map(|one| (one.count, one.is_in_trash)), is_halfway.then_some((1, false)));
                 let problems = if finish { left.tidy() } else { left.bring_back() };
@@ -811,7 +824,7 @@ mod tests {
             list.next(&copy, &from).unwrap();
             list.created(&system::identify(&copy).unwrap()).unwrap();
             drop(list);
-            let problems = left(&lists).pop().unwrap().tidy();
+            let problems = one_left(&lists).tidy();
             let is_only_one = is_move && !has_original;
             assert_eq!((copy.exists(), problems.len()), (is_only_one, usize::from(is_only_one)));
             fs::remove_dir_all(&lists).unwrap();
@@ -832,7 +845,7 @@ mod tests {
         assert!(left(&base).is_empty());
         let file = list.path.clone();
         drop(list);
-        let found = left(&base);
+        let found = vec![one_left(&base)];
         assert_eq!(found[0].plans, [plan, folder]);
         assert_eq!(found[0].finished, 2);
         assert!(left(&base).is_empty(), "two windows offer the same");
