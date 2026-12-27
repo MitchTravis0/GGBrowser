@@ -5,10 +5,11 @@ service=/usr/lib/ggbrowser/ggb-service
 $service status | grep -q 'Failed$' || exit 0
 options=/etc/systemd/system/ggbrowser.service.d
 mkdir -p $options
-for one in SystemCallFilter= CapabilityBoundingSet='~' NoNewPrivileges=no RestrictNamespaces=no IPAddressDeny= \
+for one in SystemCallFilter= CapabilityBoundingSet='~' NoNewPrivileges=no IPAddressDeny= \
     MemoryDenyWriteExecute=no; do
     printf '[Service]\n%s\n' "$one" > $options/try.conf
     systemctl daemon-reload
+    systemctl reset-failed ggbrowser
     systemctl restart ggbrowser
     sleep 2
     echo "with $one: $($service status | tr '\n' ' ')"

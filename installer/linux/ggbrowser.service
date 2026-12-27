@@ -22,15 +22,16 @@ RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount fanotify_init fanotify_mark name_to_handle_at open_by_handle_at
-SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @reboot @swap
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @reboot @swap unshare setns
 SystemCallErrorNumber=EPERM
 MemoryDenyWriteExecute=yes
 LockPersonality=yes
-RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 # Don't add options that give it other folders than everyone sees, such as ProtectHome or PrivateTmp. What is
 # mounted over a folder is left out of the search.
+# RestrictNamespaces doesn't work either: from systemd 263 on, it refuses the private view of a drive that this needs.
+# The filter above leaves out unshare and setns instead.
 
 [Install]
 WantedBy=multi-user.target
