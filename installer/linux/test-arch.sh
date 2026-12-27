@@ -41,11 +41,23 @@ inside bash -euxo pipefail <<'END'
 
     useradd -m builder
     echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-    cp -r /checkout/installer/linux/arch /home/builder/package
-    chown -R builder /home/builder/package
     git config --system --add safe.directory '*'
-    su builder -c 'cd ~/package && GGB_SOURCE=git+file:///checkout makepkg -s --noconfirm'
-    ls -l /home/builder/package/*.pkg.tar.*
+    git config --system user.name test
+    git config --system user.email test@localhost
+    git config --system init.defaultBranch main
+    # As Omarchy has it.
+    git config --system pull.rebase true
+    cat > /home/builder/build.sh <<'BUILD'
+        set -eux
+        cd
+        git init -q --bare origin
+        git -C /checkout push -q ~/origin HEAD:refs/heads/main
+        git clone -q origin clone
+        cd clone/installer/linux/arch
+        GGB_SOURCE=git+file://$HOME/origin makepkg -s --noconfirm
+        ls -l ./*.pkg.tar.*
+BUILD
+    su builder -c 'bash ~/build.sh'
 END
 explain() {
     { set +x; } 2> /dev/null
@@ -53,7 +65,7 @@ explain() {
     exit 1
 }
 inside bash -euxo pipefail <<'END' || explain
-    package=$(ls /home/builder/package/*.pkg.tar.*)
+    package=$(ls /home/builder/clone/installer/linux/arch/*.pkg.tar.*)
     # In the home folders, which are a subvolume of their own.
     GGB_INSTALL='pacman -U --noconfirm' GGB_REMOVE='pacman -R --noconfirm ggbrowser-git' GGB_PLACE=/data/home \
         bash /checkout/installer/linux/test-package.sh "$package"
@@ -63,6 +75,27 @@ inside bash -euxo pipefail <<'END' || explain
     sleep 3
     /usr/lib/ggbrowser/ggb-service status
     test "$(/usr/lib/ggbrowser/ggb-service search ggbsystem | sed -n 2p)" = /data/ggbsystem
+    test "$(/usr/lib/ggbrowser/ggb-service search ggbsystem | head -1 | cut -d' ' -f1)" = 1
+
+    # An update with the command that the app shows, after the recipe changed there too.
+    before=$(pacman -Q ggbrowser-git)
+    cat > /home/builder/update.sh <<'UPDATE'
+        set -eux
+        cd
+        git clone -q origin newer
+        cd newer
+        sed -i 's/^pkgver=.*/pkgver=1/' installer/linux/arch/PKGBUILD
+        git commit -qam 'Something newer'
+        git push -q
+        command=$(grep -oP '"\Kgit restore[^"]+' crates/app/src/updates.rs)
+        cd ~/clone/installer/linux/arch
+        test -z "$(git status --porcelain | grep -v PKGBUILD)"
+        GGB_SOURCE=git+file://$HOME/origin bash -c "$command --noconfirm"
+UPDATE
+    su builder -c 'bash ~/update.sh'
+    test "$(pacman -Q ggbrowser-git)" != "$before"
+    test "$(cat /usr/lib/ggbrowser/package)" = arch-git
+    sleep 3
     test "$(/usr/lib/ggbrowser/ggb-service search ggbsystem | head -1 | cut -d' ' -f1)" = 1
 
     # The window, with X11 and with a Wayland desktop like Hyprland.

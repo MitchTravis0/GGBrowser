@@ -2968,7 +2968,7 @@ fn with_updates(folder: &Path, updater: Arc<updates::StandIn>) -> User {
 fn updates_of_a_package() {
     let commands = [
         (Package::Deb, "sudo apt install ./ggbrowser_9.0.0_amd64.deb", "Open the download page"),
-        (Package::ArchGit, "git pull && makepkg -si", "What's new"),
+        (Package::ArchGit, "git restore PKGBUILD && git pull && makepkg -si", "What's new"),
     ];
     for (package, command, page) in commands {
         let folder = Folder::new("updates-package");

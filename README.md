@@ -124,7 +124,7 @@ cd GGBrowser/installer/linux/arch
 makepkg -si
 ```
 
-To update it later, run `git pull && makepkg -si` there. `sudo pacman -R ggbrowser-git` removes it.
+To update it later, run `git restore PKGBUILD && git pull && makepkg -si` there. `sudo pacman -R ggbrowser-git` removes it.
 
 ## Updates
 

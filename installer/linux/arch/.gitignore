@@ -1,0 +1,5 @@
+# What makepkg leaves here.
+/ggbrowser/
+/pkg/
+/src/
+/*.pkg.tar.*

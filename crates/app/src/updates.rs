@@ -99,7 +99,10 @@ impl Package {
                 "Download the .deb file, then run this in the folder where it is:",
                 format!("sudo apt install ./ggbrowser_{new}_amd64.deb"),
             ),
-            Self::ArchGit => ("Run this in the folder where you built it:", "git pull && makepkg -si".into()),
+            // makepkg writes the number of the version into PKGBUILD, and git doesn't pull over that.
+            Self::ArchGit => {
+                ("Run this in the folder where you built it:", "git restore PKGBUILD && git pull && makepkg -si".into())
+            }
         }
     }
 }
