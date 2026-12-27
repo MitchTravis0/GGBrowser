@@ -1,6 +1,7 @@
 //! The window. It asks the service, and knows nothing about drives itself.
 
 pub mod actions;
+pub mod archive;
 pub mod clipboard;
 pub mod copy;
 #[cfg(not(windows))]
@@ -10,11 +11,13 @@ mod copy_windows;
 pub mod destroy;
 pub mod drag;
 pub mod drives;
+pub mod extracting;
 pub mod folder;
 mod icons;
 pub mod jobs;
 pub mod measure;
 pub mod open;
+pub mod picker;
 mod pictures;
 pub mod process;
 pub mod question;

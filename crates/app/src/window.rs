@@ -23,11 +23,13 @@ use crate::clipboard::{self, Clipboard, Content, Files};
 use crate::destroy;
 use crate::drag::{Desk, Outside};
 use crate::drives::{Drive, Drives};
+use crate::extracting;
 use crate::folder::{self, Browser};
 use crate::icons::{self, Icon};
 use crate::jobs::{Actions, Outcome, Report};
 use crate::measure::{Kind, Measure};
 use crate::open::{self, Owner};
+use crate::picker::{self, Picker};
 use crate::pictures::Pictures;
 use crate::question::{self, Question};
 use crate::rename::{self, Choice, Naming, moved, name_of};
@@ -86,6 +88,8 @@ pub struct Options {
     pub search: String,
     /// The usual program if there is none.
     pub opener: Option<Opener>,
+    /// To choose a folder. That of the system if there is none.
+    pub picker: Option<Picker>,
     /// Where to note unfinished actions. The user's own folder if there is none.
     pub lists: Option<PathBuf>,
     /// Where the look and the pinned folders are kept. Nowhere if there is none.
@@ -137,7 +141,18 @@ struct Seek {
     reveal: bool,
 }
 
+/// A path from the bar, until it is known what is there.
+struct Going {
+    /// As it was in the bar.
+    text: String,
+    path: PathBuf,
+    found: Receiver<Result<bool, String>>,
+}
+
+const PRESS_ENTER: &str = "Press Enter to go to this path.";
+
 pub struct Window {
+    going: Option<Going>,
     pub text: String,
     /// Whether it shows what takes space.
     is_space: bool,
@@ -201,10 +216,12 @@ pub struct Window {
     question: Option<Question>,
     /// Whether to delete for good.
     destroying: Option<destroy::Question>,
+    extracting: Option<extracting::Question>,
     /// What came of the first part of the same action, which went to the trash.
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
     opener: Opener,
+    picker: Picker,
     /// What to show, and instead of what, once a file is open or not.
     opened: (Sender<Opened>, Receiver<Opened>),
     measure: Option<Measure>,
@@ -313,9 +330,12 @@ impl Window {
             to_copy: None,
             question: None,
             destroying: None,
+            extracting: None,
             first_part: None,
             closing: Closing::No,
+            going: None,
             opener: options.opener.unwrap_or_else(|| Arc::new(open::open)),
+            picker: options.picker.unwrap_or_else(|| Arc::new(picker::pick)),
             opened: channel(),
             measure: options.measure.map(Measure::new),
             picture: options.picture,
@@ -352,7 +372,8 @@ impl Window {
     fn wanted(&self) -> Wanted {
         let mut wanted = Wanted {
             place: self.place.clone(),
-            text: self.text.clone(),
+            // A path is a place to go to, and nothing to search.
+            text: if folder::typed(&self.text).is_some() { String::new() } else { self.text.clone() },
             order: self.folder_order,
             space: self.is_space,
             ..Wanted::default()
@@ -680,6 +701,8 @@ impl Window {
                 );
                 self.refresh();
             }
+            Outcome::AsksToExtract(question) => self.extracting = Some(question),
+            Outcome::Extracted(report) => self.extracted(report),
             Outcome::Copied(report) => self.copied(report, false),
             Outcome::Moved(report) => self.copied(report, true),
             Outcome::MoveUndone(report) => {
@@ -713,6 +736,38 @@ impl Window {
         };
         self.tell(report, if is_move { "Moved" } else { "Copied" }, &how);
         self.refresh();
+    }
+
+    fn extracted(&mut self, report: Report) {
+        self.seek_first(&report);
+        if report.done.is_empty() && report.problems.is_empty() {
+            self.hint = Some("Stopped. Nothing was extracted.".into());
+        } else {
+            let how = match report.done.first().and_then(|first| first.parent()) {
+                Some(folder) if Some(folder) != self.place.as_deref() => format!("to “{}”", short_name(folder)),
+                _ => "here".into(),
+            };
+            self.tell(report, "Extracted", &how);
+        }
+        self.refresh();
+    }
+
+    /// Shows the question where to extract, or for the password.
+    fn ask_about_archives(&mut self, ctx: &egui::Context) {
+        let Some(mut question) = self.extracting.take() else { return };
+        match question.show(ctx, &self.picker) {
+            extracting::Choice::None => self.extracting = Some(question),
+            extracting::Choice::Extract => self.actions.extract(question, ctx),
+            extracting::Choice::Cancel => match self.actions.leave_archives(question) {
+                Some(report) => self.extracted(report),
+                None => self.hint = Some("Nothing was extracted.".into()),
+            },
+        }
+    }
+
+    /// The question about archives that is open.
+    pub fn extracting(&self) -> Option<&extracting::Question> {
+        self.extracting.as_ref()
     }
 
     /// Selects the first one, if it is in the open folder.
@@ -784,7 +839,7 @@ impl Window {
 
     /// Whether a question has to be answered first.
     fn is_asking(&self) -> bool {
-        self.question.is_some() || self.destroying.is_some() || self.finder.is_some()
+        self.question.is_some() || self.destroying.is_some() || self.extracting.is_some() || self.finder.is_some()
     }
 
     /// The question that is open.
@@ -964,10 +1019,38 @@ impl Window {
             self.hint = Some("Select only one to open it.".into());
         } else if let Some(row) = self.selection.one() {
             self.open_row(row, ctx);
-        } else if let Some(folder) = folder::typed(&self.text) {
-            self.open(Some(folder), None);
+        } else if let Some(path) = folder::typed(&self.text) {
+            self.go_to(path, ctx);
         } else if self.asked.is_search() {
             self.open_best = true;
+        }
+    }
+
+    /// Goes to a path from the bar. Looks at it on another thread, because the drive can be asleep or far away.
+    fn go_to(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let (send, found) = channel();
+        let (at, ctx) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // Fails if the user went elsewhere meanwhile.
+            let _ = send.send(folder::is_folder(&at));
+            ctx.request_repaint();
+        });
+        self.hint = Some("Looking…".into());
+        self.going = Some(Going { text: self.text.clone(), path, found });
+    }
+
+    /// Opens the folder at the path, or that of the file.
+    fn arrive(&mut self) {
+        let Some(result) = self.going.as_ref().and_then(|going| going.found.try_recv().ok()) else { return };
+        let Some(Going { text, path, .. }) = self.going.take() else { return };
+        if text != self.text {
+            return;
+        }
+        self.hint = None;
+        match result {
+            Ok(true) => self.open(Some(path), None),
+            Ok(false) => self.open(path.parent().map(Path::to_owned), Some(path)),
+            Err(why) => self.hint = Some(why),
         }
     }
 
@@ -1228,7 +1311,20 @@ impl Window {
         }
         if response.changed() {
             self.is_typing = true;
+            self.hint.take_if(|hint| hint == PRESS_ENTER);
+            if let Some(path) = folder::typed(&self.text) {
+                // Enter is about the path now.
+                self.selection.clear();
+                self.hint = Some(PRESS_ENTER.into());
+                let is_pasted = ui.input(|input| {
+                    input.events.iter().any(|event| matches!(event, egui::Event::Paste(text) if *text == self.text))
+                });
+                if is_pasted && folder::is_local(&path) {
+                    self.go_to(path, ui.ctx());
+                }
+            }
         }
+        self.arrive();
         ui.ctx().accesskit_node_builder(id, |node| {
             node.set_label(hint);
             node.set_keyboard_shortcut("Escape");
@@ -1589,6 +1685,9 @@ impl Window {
                 ),
             });
             let text = match what {
+                What::Extract => "The app ended early while extracting an archive. The archive is untouched. Tidying up \
+                                  removes the unfinished folder."
+                    .into(),
                 What::Copy => format!(
                     "The app ended early while copying. {finished} of {total} files were copied and stay. Unfinished files \
                      may be left."
@@ -2082,6 +2181,7 @@ impl Window {
         self.show_finder(&ctx);
         self.ask_about_names(&ctx);
         self.ask_to_delete(&ctx);
+        self.ask_about_archives(&ctx);
         self.carry_on(ui);
         if self.pending.is_some() {
             ctx.request_repaint();

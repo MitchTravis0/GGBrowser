@@ -8,7 +8,7 @@ $packages = (cargo metadata --locked --format-version 1 --filter-platform $Targe
 if ($LASTEXITCODE) { throw 'cargo metadata failed' }
 
 # Licences that allow what we do. A new one needs a look first.
-$fine = 'MIT', 'Apache-2.0', 'Zlib', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', 'BSL-1.0', 'Unicode-3.0', '0BSD', 'Unlicense', 'CC0-1.0', 'OFL-1.1', 'Ubuntu-font-1.0'
+$fine = 'MIT', 'Apache-2.0', 'Zlib', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', 'BSL-1.0', 'Unicode-3.0', '0BSD', 'Unlicense', 'CC0-1.0', 'OFL-1.1', 'Ubuntu-font-1.0', 'bzip2-1.0.6'
 $texts = [ordered]@{}
 $list = foreach ($name in $used) {
     $package = $packages | Where-Object { "$($_.name) v$($_.version)" -eq $name } | Select-Object -First 1

@@ -265,7 +265,7 @@ fn explain(error: &io::Error) -> String {
 /// The folder that a typed text names, if it is a full path.
 pub fn typed(text: &str) -> Option<PathBuf> {
     let text = text.trim().trim_matches('"');
-    let path = PathBuf::from(text);
+    let path = expanded(text).unwrap_or_else(|| PathBuf::from(text));
     if cfg!(windows) && text.len() == 2 && text.ends_with(':') {
         return Some(drive_root(path));
     }
@@ -274,6 +274,40 @@ pub fn typed(text: &str) -> Option<PathBuf> {
     }
     // Without `..` and the like.
     std::path::absolute(path).ok()
+}
+
+/// With the folder that `~` or a variable such as `%APPDATA%` at the start stands for.
+fn expanded(text: &str) -> Option<PathBuf> {
+    if let Some(rest) = text.strip_prefix('~') {
+        let rest = rest.strip_prefix(std::path::is_separator).or(rest.is_empty().then_some(""))?;
+        return Some(std::env::home_dir()?.join(rest));
+    }
+    if cfg!(windows) {
+        let (name, rest) = text.strip_prefix('%')?.split_once('%')?;
+        let mut path = std::env::var_os(name).filter(|_| !name.is_empty())?;
+        path.push(rest);
+        return Some(path.into());
+    }
+    None
+}
+
+/// Whether it is on a drive of this PC. Only connecting to another one can tell it who the user is.
+pub fn is_local(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_)),
+        _ => cfg!(not(windows)),
+    }
+}
+
+/// Whether there is a folder at this path, or something else. Can take long.
+pub fn is_folder(path: &Path) -> Result<bool, String> {
+    fs::metadata(literal(path)).map(|data| data.is_dir()).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "There is no file or folder at this path.".into(),
+        io::ErrorKind::PermissionDenied => "You don't have permission to open this path.".into(),
+        _ => format!("Can't open this path: {error}"),
+    })
 }
 
 /// `C:` as `C:\`. The first would be the current folder on that drive.
@@ -434,6 +468,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn typed_paths() {
+        let data = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+        assert_eq!(typed("%AppData%"), Some(data.clone()));
+        assert_eq!(typed(r#""%APPDATA%\a b""#), Some(data.join("a b")));
+        assert_eq!(typed(r"~\x"), Some(std::env::home_dir().unwrap().join("x")));
+        for text in ["%", "%%", "%no such thing%", "100%", "~x"] {
+            assert_eq!(typed(text), None, "{text}");
+        }
+        assert!(is_local(r"C:\a".as_ref()));
+        for path in [r"\\server\share", r"\\.\pipe\x", r"\\?\UNC\server\share"] {
+            assert!(!is_local(path.as_ref()), "{path}");
+        }
         assert_eq!(typed("G:"), Some(r"G:\".into()));
         assert_eq!(typed(r#" "G:\a b\..\c/d" "#), Some(r"G:\c\d".into()));
         for text in ["report", "ext:pdf", r"a\b", "", r"\a", "é:"] {

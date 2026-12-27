@@ -171,6 +171,8 @@ pub struct Made {
     is_final: bool,
     /// What it is a copy of.
     original: PathBuf,
+    /// It came out of an archive.
+    is_extracted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -440,7 +442,7 @@ fn numbered(name: &OsStr, number: usize, is_dir: bool) -> OsString {
 }
 
 /// Tries the name, and with numbers if both are kept.
-fn with_free_name<T>(
+pub(crate) fn with_free_name<T>(
     name: &OsStr,
     is_dir: bool,
     keep_both: bool,
@@ -1313,7 +1315,22 @@ impl Made {
             Old::Trashed(old) => (Some(old), None),
             Old::Aside(old) => (None, Some(old)),
         };
-        Self { path, identity, content, kind, is_top, replaced, aside, is_final: false, original: original.into() }
+        Self {
+            path,
+            identity,
+            content,
+            kind,
+            is_top,
+            replaced,
+            aside,
+            is_final: false,
+            original: original.into(),
+            is_extracted: false,
+        }
+    }
+
+    pub(crate) fn extracted(archive: &Path, made: (PathBuf, Identity, Content), kind: Kind, is_top: bool) -> Self {
+        Self { is_extracted: true, ..Self::new(archive, made, kind, is_top, Old::None) }
     }
 
     pub fn is_top(&self) -> bool {
@@ -1328,8 +1345,15 @@ impl Made {
         self.kind
     }
 
+    pub(crate) fn is_extracted(&self) -> bool {
+        self.is_extracted
+    }
+
     /// Whether the original isn't there any more as it was copied. Folders don't count, only what is in them.
     pub(crate) fn is_last(&self) -> bool {
+        if self.is_extracted {
+            return self.kind != Kind::Folder && fs::symlink_metadata(literal(&self.original)).is_err();
+        }
         self.kind != Kind::Folder
             && !system::look(&self.original).is_ok_and(|(_, data)| match self.kind {
                 Kind::File => data.is_file() && is_same(&content(&data), &self.content),

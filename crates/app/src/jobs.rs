@@ -11,8 +11,10 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::actions::{self, Identity, Problem, Renamed, TRASH, system};
+use crate::archive::{self, Stop};
 use crate::copy::{self, Made, Moved};
 use crate::destroy;
+use crate::extracting::{self, About};
 use crate::question::Question;
 use crate::rename::{Naming, name_of};
 use crate::text;
@@ -50,6 +52,9 @@ pub enum Outcome {
     Broken,
     /// Some names are taken.
     Asks(Question),
+    Extracted(Report),
+    /// Where to, or the password.
+    AsksToExtract(extracting::Question),
 }
 
 /// What came of an action, and what of it can be undone.
@@ -116,6 +121,10 @@ impl Actions {
         let bytes = progress.total_bytes.load(Ordering::Relaxed);
         let stopping = if progress.is_stopped() { " Stopping…" } else { "" };
         (since.elapsed() > crate::window::SLOW).then(|| match total {
+            0 if bytes > 0 => {
+                let now = text::size(progress.bytes.load(Ordering::Relaxed).min(bytes));
+                format!("{what}: {now} of {}.{stopping}", text::size(bytes))
+            }
             0 => format!("{what}…{stopping}"),
             _ if bytes > 0 => {
                 let now = text::size(progress.bytes.load(Ordering::Relaxed).min(bytes));
@@ -323,6 +332,25 @@ impl Actions {
         });
     }
 
+    /// Extracts archives one after the other. Asks if one needs a password.
+    pub fn extract(&mut self, question: extracting::Question, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let lists = self.lists.clone();
+        self.start(ctx, "Extracting".into(), move |progress, show| extract(question, lists, progress, show));
+    }
+
+    /// The user closed that question. What was extracted before it stays.
+    pub fn leave_archives(&mut self, question: extracting::Question) -> Option<Report> {
+        let extracting::Question { made, report, archives, .. } = question;
+        if made.is_empty() && report.problems.is_empty() {
+            return None;
+        }
+        self.done.extend((!made.is_empty()).then(|| copied(made)));
+        Some(Report { left: archives.len(), ..report })
+    }
+
     /// Goes on after the question.
     pub fn answered(&mut self, question: Question, ctx: &egui::Context) {
         let lists = self.lists.clone();
@@ -361,9 +389,7 @@ impl Actions {
             }
             Some(Done::Copied(made, _)) => {
                 let lists = self.lists.clone();
-                self.start(ctx, "Taking back the copy".into(), move |progress, show| {
-                    undo_copy(made, lists, progress, show)
-                });
+                self.start(ctx, "Undoing".into(), move |progress, show| undo_copy(made, lists, progress, show));
             }
             Some(Done::Moved(moved)) => {
                 let lists = self.lists.clone();
@@ -503,7 +529,10 @@ fn restore_all(things: Vec<Trashed>, progress: &Progress, show: &dyn Fn()) -> (R
 /// Such as `“report.txt”` or `3 copies`.
 fn copies(made: &[Made]) -> String {
     let mut tops = made.iter().filter(|made| made.is_top());
+    let is_extracted = made.iter().any(Made::is_extracted);
     match (tops.next(), tops.count()) {
+        (Some(one), 0) if is_extracted => format!("“{}”", name_of(&one.path)),
+        (_, more) if is_extracted => format!("{} extracted things", text::count(more as u64 + 1)),
         (Some(one), 0) => format!("the copy “{}”", name_of(&one.path)),
         (_, more) => format!("{} copies", text::count(more as u64 + 1)),
     }
@@ -536,6 +565,49 @@ fn copy_on(question: Question, lists: Option<PathBuf>, progress: &Progress, show
     }
     let (report, done) = ended(made, moved, report);
     (if is_move { Outcome::Moved(report) } else { Outcome::Copied(report) }, done)
+}
+
+fn extract(
+    mut question: extracting::Question,
+    lists: Option<PathBuf>,
+    progress: &Progress,
+    show: &dyn Fn(),
+) -> Message {
+    while let Some(one) = question.archives.first() {
+        if progress.is_stopped() {
+            break;
+        }
+        let into = question.into.clone().or_else(|| Some(one.path.parent()?.to_owned())).unwrap_or_default();
+        match archive::extract(one, &into, &question.password, lists.as_deref(), progress, show) {
+            Ok((made, problems)) => {
+                question.report.done.extend(made.iter().filter(|made| made.is_top()).map(|made| made.path.clone()));
+                question.made.extend(made);
+                question.report.problems.extend(problems);
+            }
+            Err(Stop::Cancelled) => break,
+            Err(Stop::NoFolder) if question.into.is_some() => {
+                let problem = "This folder doesn't exist.".into();
+                question.ask(About::Folder, into.to_string_lossy().into_owned(), Some(problem));
+                return (Outcome::AsksToExtract(question), None);
+            }
+            Err(Stop::Password { is_wrong }) => {
+                let problem = is_wrong.then(|| "This password is wrong, or the archive is damaged.".into());
+                question.ask(About::Password, String::new(), problem);
+                return (Outcome::AsksToExtract(question), None);
+            }
+            Err(problem) => {
+                let why = match problem {
+                    Stop::Failed(why) => why,
+                    _ => "The folder doesn't exist any more.".into(),
+                };
+                question.report.problems.push(format!("“{}” wasn't extracted. {why}", name_of(&one.path)));
+            }
+        }
+        question.archives.remove(0);
+    }
+    let extracting::Question { archives, made, mut report, .. } = question;
+    report.left = archives.len();
+    (Outcome::Extracted(report), (!made.is_empty()).then(|| copied(made)))
 }
 
 /// Nothing more comes, so this is what happened.

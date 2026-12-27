@@ -69,17 +69,27 @@ pub struct CopyList {
 
 const COPY_HEADER: &str = "ggbrowser copying 3";
 const MOVE_HEADER: &str = "ggbrowser moving 3";
+const EXTRACT_HEADER: &str = "ggbrowser extracting 1";
 /// Without the lines about files that are set aside.
 const OLD_HEADERS: [&str; 2] = ["ggbrowser copying 2", "ggbrowser moving 2"];
 
 impl CopyList {
     /// Returns once it is on the disk.
     pub(crate) fn write(folder: &Path, total: usize, is_move: bool) -> io::Result<Self> {
+        Self::begin(folder, total, if is_move { MOVE_HEADER } else { COPY_HEADER })
+    }
+
+    /// For the one folder that an archive is extracted into.
+    pub(crate) fn extracting(folder: &Path) -> io::Result<Self> {
+        Self::begin(folder, 1, EXTRACT_HEADER)
+    }
+
+    fn begin(folder: &Path, total: usize, header: &str) -> io::Result<Self> {
         make_private(folder)?;
         let path = folder.join(format!("{}.list", crate::trash::random_name(total, "copy").trim_matches('.')));
         let mut file = File::create_new(&path)?;
         file.lock()?;
-        file.write_all(format!("{}\n{total}\n", if is_move { MOVE_HEADER } else { COPY_HEADER }).as_bytes())?;
+        file.write_all(format!("{header}\n{total}\n").as_bytes())?;
         file.sync_all()?;
         Ok(Self { path, file, remains: 0 })
     }
@@ -352,7 +362,7 @@ struct Copying {
 }
 
 fn read_copy(text: &str) -> Option<Copying> {
-    let headers = [COPY_HEADER, MOVE_HEADER].into_iter().chain(OLD_HEADERS);
+    let headers = [COPY_HEADER, MOVE_HEADER, EXTRACT_HEADER].into_iter().chain(OLD_HEADERS);
     let mut lines = headers.into_iter().find_map(|header| text.strip_prefix(header))?.trim_start().lines();
     let mut list = Copying { total: lines.next()?.parse().ok()?, ..Copying::default() };
     for line in lines {
@@ -429,6 +439,7 @@ pub enum What {
     Trash,
     Copy,
     Move,
+    Extract,
 }
 
 /// Files that were being replaced, and can still be replaced or not.
@@ -551,7 +562,13 @@ impl Left {
                     ));
                     Ok(())
                 }
+                // The list doesn't say that it is a folder.
+                Some(who) if self.what == What::Extract => {
+                    crate::archive::remove(path, &Identity { is_dir: true, ..who.clone() })
+                }
                 Some(who) => patiently(|| system::remove_name(path, who)),
+                // It ended right after making the folder. Works only if nothing is in it.
+                None if self.what == What::Extract && fs::remove_dir(crate::folder::literal(path)).is_ok() => Ok(()),
                 None => {
                     problems.push(format!(
                         "{} is probably the start of a copy, but that isn't certain, so it was left alone. If it is empty, you can delete it.",
@@ -588,7 +605,11 @@ pub fn left(folder: &Path) -> Vec<Left> {
             let mut text = String::new();
             file.read_to_string(&mut text).ok()?;
             if let Some(Copying { total, finished, temporary, replacing, waiting }) = read_copy(&text) {
-                let what = if text.starts_with("ggbrowser moving") { What::Move } else { What::Copy };
+                let what = match () {
+                    () if text.starts_with("ggbrowser moving") => What::Move,
+                    () if text.starts_with(EXTRACT_HEADER) => What::Extract,
+                    () => What::Copy,
+                };
                 return Some(Left {
                     path,
                     _file: file,

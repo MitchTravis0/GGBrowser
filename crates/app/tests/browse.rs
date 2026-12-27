@@ -39,9 +39,7 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        if self.0.to_str().unwrap().contains("deleting") {
-            common::purge_all(&self.0);
-        }
+        common::purge_all(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -3258,4 +3256,193 @@ fn space_without_a_service() {
     user.press(Key::Delete, NONE);
     user.wait("less", |window| total(window).is_some_and(|(_, files)| files == 2));
     assert!(!root.join("a/two.txt").exists());
+}
+
+/// Two files, with a password if there is one.
+fn small_zip(password: Option<&str>) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut options = zip::write::SimpleFileOptions::default();
+    if let Some(password) = password {
+        options = options.with_aes_encryption(zip::AesMode::Aes256, password);
+    }
+    for name in ["one.txt", "sub/two.txt"] {
+        zip.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut zip, name.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn extracting() {
+    let (_folder, left, right) = two_places("extracting");
+    for (name, password) in [("open.zip", None), ("secret.zip", Some("right"))] {
+        fs::write(right.join(name), small_zip(password)).unwrap();
+    }
+    fs::write(right.join("other.txt"), "other").unwrap();
+    let mut user = User::new(Some(right.clone()));
+    user.wait("the files", |window| window.shown().is_some_and(|answer| answer.found.len() >= 3));
+    // Only for archives, and not if something else is selected, too.
+    user.click_text("other.txt");
+    assert!(!user.window.can(Do::Extract));
+    user.press(Key::A, CTRL);
+    assert!(!user.window.can(Do::Extract));
+    user.click_text("open.zip");
+    assert!(user.window.can(Do::Extract) && user.window.can(Do::ExtractTo));
+    let ctx = user.ctx.clone();
+    user.window.run(Do::Extract, &ctx);
+    user.finish("Extracted “open” here.");
+    user.wait("the folder", |window| window.selected().is_some_and(|path| path.ends_with("open")));
+    assert_eq!(fs::read_to_string(right.join("open/sub/two.txt")).unwrap(), "sub/two.txt");
+    user.press(Key::Z, CTRL);
+    user.finish("Moved “open” to the");
+    assert!(!right.join("open").exists() && right.join("open.zip").exists());
+
+    // Into another folder, only with the keyboard.
+    user.click_text("open.zip");
+    user.window.run(Do::ExtractTo, &ctx);
+    user.frame(vec![]);
+    user.frame(vec![]);
+    assert_eq!(user.window.extracting().unwrap().text, right.to_str().unwrap());
+    user.press(Key::A, CTRL);
+    user.type_text("not a path");
+    user.press(Key::Enter, NONE);
+    assert!(user.window.extracting().unwrap().problem.is_some());
+    user.frame(vec![]);
+    user.press(Key::A, CTRL);
+    user.type_text(left.to_str().unwrap());
+    user.press(Key::Enter, NONE);
+    user.finish("Extracted “open” to “");
+    assert!(left.join("open/one.txt").exists() && !right.join("open").exists());
+
+    // A wrong password, then the right one. Escape changes nothing.
+    user.click_text("secret.zip");
+    user.window.run(Do::Extract, &ctx);
+    user.wait("the question", |window| window.extracting().is_some());
+    user.press(Key::Escape, NONE);
+    assert!(user.window.extracting().is_none() && user.window.status() == "Nothing was extracted.");
+    user.window.run(Do::Extract, &ctx);
+    user.wait("the question", |window| window.extracting().is_some());
+    user.frame(vec![]);
+    user.type_text("wrong");
+    user.press(Key::Enter, NONE);
+    user.wait("the reason", |window| window.extracting().is_some_and(|question| question.problem.is_some()));
+    assert!(!right.join("secret").exists());
+    user.frame(vec![]);
+    user.type_text("right");
+    user.press(Key::Enter, NONE);
+    user.finish("Extracted “secret” here.");
+    assert_eq!(fs::read_to_string(right.join("secret/one.txt")).unwrap(), "one.txt");
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn choosing_where_to_extract() {
+    let (_folder, left, right) = two_places("where-to");
+    fs::create_dir(right.join("sub")).unwrap();
+    fs::write(right.join("sub/found.zip"), small_zip(None)).unwrap();
+    let saved = index_of(&right, &[("sub", None, 0, true), ("found.zip", Some(0), 1, false)]);
+    // What the user does in the window of the system: closes it, has none, and chooses a folder.
+    let answers = Mutex::new(vec![Ok(Some(left.clone())), Err(io::Error::other("none")), Ok(None)]);
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let seen = starts.clone();
+    let mut user = User::with_source(Some(right.clone()), Source::Service(r"\\.\pipe\ggbrowser-not-there".into()));
+    user.window = Window::new(
+        Options {
+            source: Some(Source::File(saved)),
+            folder: Some(right.clone()),
+            picker: Some(Arc::new(move |start: &Path, _| {
+                seen.lock().unwrap().push(start.to_owned());
+                answers.lock().unwrap().pop().unwrap()
+            })),
+            lists: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("lists")),
+            ..Options::default()
+        },
+        &user.ctx.clone(),
+    );
+    user.wait("the list", |window| window.shown().is_some());
+    // From a search, where no folder is open.
+    user.window.text = "found".into();
+    user.wait("the result", |window| window.shown().is_some_and(|answer| answer.found.len() == 1));
+    user.click_text("found.zip");
+    let ctx = user.ctx.clone();
+    user.window.run(Do::ExtractTo, &ctx);
+    user.frame(vec![]);
+    let sub = right.join("sub");
+    let text = |user: &User| user.window.extracting().unwrap().text.clone();
+    assert_eq!(text(&user), sub.to_str().unwrap());
+    for (what, is_done) in [
+        ("closing it", (|_: &Window| true) as fn(&Window) -> bool),
+        ("the reason", |window| window.extracting().unwrap().problem.is_some()),
+        ("the choice", |window| window.extracting().unwrap().text.ends_with("left")),
+    ] {
+        let before = starts.lock().unwrap().len();
+        user.frame(vec![]);
+        user.click_text("Browse…");
+        let started = starts.clone();
+        user.wait(what, move |window| started.lock().unwrap().len() > before && is_done(window));
+        user.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(30));
+        user.frame(vec![]);
+        if what != "the choice" {
+            assert_eq!(text(&user), sub.to_str().unwrap());
+        }
+    }
+    assert_eq!(*starts.lock().unwrap(), [sub.clone(), sub.clone(), sub]);
+    // The keys are back in the box.
+    user.press(Key::Enter, NONE);
+    user.finish("Extracted “found” to “left”.");
+    assert_eq!(fs::read_to_string(left.join("found/one.txt")).unwrap(), "one.txt");
+}
+
+#[test]
+fn paths_in_the_bar() {
+    let folder = Folder::new("paths");
+    let root = folder.0.clone();
+    make(&root);
+    fs::create_dir(root.join("two words")).unwrap();
+    fs::write(root.join("two words/file.txt"), "x").unwrap();
+    let mut user = User::new(Some(root.clone()));
+    let at = |place: PathBuf| move |window: &Window| window.place() == Some(&*place) && window.shown().is_some();
+    let place = root.join("two words");
+
+    // Pasting goes there at once, also with the quotes of "Copy as path".
+    user.frame(vec![Event::Paste(format!("\"{}\"", place.display()))]);
+    user.wait("the folder", at(place.clone()));
+    assert_eq!((user.window.text.as_str(), &user.window.status()[..]), ("", "1 file"));
+    user.press(Key::ArrowLeft, ALT);
+    user.wait("the first folder", at(root.clone()));
+
+    // A file is shown in its folder, and not opened.
+    user.frame(vec![Event::Paste(place.join("file.txt").to_str().unwrap().into())]);
+    user.wait("the file", |window| window.selected().is_some_and(|path| path.ends_with("file.txt")));
+    assert!(user.window.place() == Some(&place) && user.opened.lock().unwrap().is_empty());
+
+    // Typing waits for Enter, whatever was selected, and doesn't search meanwhile.
+    user.type_text(root.to_str().unwrap());
+    user.frame(vec![]);
+    assert_eq!(user.window.status(), "Press Enter to go to this path.");
+    assert!(user.window.place() == Some(&place) && user.window.selected().is_none() && user.names() == ["file.txt"]);
+    user.press(Key::Enter, NONE);
+    user.wait("the typed folder", at(root.clone()));
+
+    // A wrong one stays, to correct it.
+    let wrong = root.join("not there");
+    user.frame(vec![Event::Paste(wrong.to_str().unwrap().into())]);
+    user.wait("the reason", |window| window.status() == "There is no file or folder at this path.");
+    assert_eq!((user.window.text.as_str(), user.window.place()), (wrong.to_str().unwrap(), Some(&*root)));
+    user.press(Key::Escape, NONE);
+    assert!(user.window.text.is_empty());
+
+    // Other text is still a search, and nothing goes to another PC without Enter.
+    user.frame(vec![Event::Paste("two words".into())]);
+    user.frame(vec![]);
+    assert_eq!((user.window.text.as_str(), user.window.place()), ("two words", Some(&*root)));
+    user.press(Key::Escape, NONE);
+    if cfg!(windows) {
+        user.frame(vec![Event::Paste(r"\\ggb-no-such-server\share".into())]);
+        std::thread::sleep(Duration::from_millis(50));
+        user.frame(vec![]);
+        assert_eq!(user.window.status(), "Press Enter to go to this path.");
+    }
 }

@@ -24,6 +24,14 @@ required-features = ["own-service"]
 [dependencies]
 # Without "links". The only web page is opened by `open::web`.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+# Archives. Only their decoders are used: where a file goes is decided by `archive.rs`, never by them.
+bzip2 = "0.6.1"
+flate2 = "1.1.11"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization", "xz"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "brotli", "bzip2", "deflate", "lz4", "ppmd", "zstd"] }
+tar = { version = "0.4.47", default-features = false }
+zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "deflate64", "zstd"] }
+zstd = "0.14.6"
 ggb-core = { path = "../core" }
 ggb-platform = { path = "../platform" }
 ggb-service = { path = "../service" }
@@ -38,10 +46,13 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Wdk_Sys
 
 [target.'cfg(not(windows))'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
+# To choose a folder in a window of the desktop. eframe brings the same version.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # Only for thumbnails, which Windows makes itself. eframe brings the same version.
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "compress", "util"] }
 # Reads the window like a screen reader. eframe brings the same version.
 accesskit_consumer = "0.39"
 ggb-bench = { path = "../bench" }

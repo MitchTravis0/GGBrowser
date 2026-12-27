@@ -13,6 +13,8 @@ pub enum Do {
     Paste,
     CopyAcross,
     MoveAcross,
+    Extract,
+    ExtractTo,
     NewFolder,
     Rename,
     Delete,
@@ -49,7 +51,7 @@ pub enum Do {
     UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 42] = [
+const ALL: [(Do, &str, &str); 44] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
@@ -58,6 +60,8 @@ const ALL: [(Do, &str, &str); 42] = [
     (Do::Paste, "Paste", "Ctrl+V"),
     (Do::CopyAcross, "Copy to the other side", ""),
     (Do::MoveAcross, "Move to the other side", ""),
+    (Do::Extract, "Extract here", ""),
+    (Do::ExtractTo, "Extract to…", ""),
     (Do::NewFolder, "New folder", "Ctrl+Shift+N"),
     (Do::Rename, "Rename", "F2"),
     (Do::Delete, "Delete", "Del"),
@@ -95,8 +99,9 @@ const ALL: [(Do, &str, &str); 42] = [
 ];
 
 /// The menu of a file, in groups.
-const MENU: [&[Do]; 5] = [
+const MENU: [&[Do]; 6] = [
     &[Do::Open, Do::OpenInTab, Do::ShowInFolder],
+    &[Do::Extract, Do::ExtractTo],
     &[Do::Cut, Do::Copy, Do::Paste],
     &[Do::CopyAcross, Do::MoveAcross],
     &[Do::Rename, Do::Delete, Do::DeleteForGood],
@@ -133,7 +138,7 @@ fn about(action: Do) -> (&'static str, &'static str) {
 }
 
 impl Window {
-    pub(super) fn can(&self, action: Do) -> bool {
+    pub fn can(&self, action: Do) -> bool {
         let is_top = !self.asked.is_search() && self.place.is_none();
         let is_free = !self.actions.busy();
         let some = !self.selection.is_empty() && !is_top;
@@ -150,6 +155,7 @@ impl Window {
             Do::CopyAcross | Do::MoveAcross => {
                 some && is_free && self.other_place().flatten().is_some_and(|other| Some(other) != self.place())
             }
+            Do::Extract | Do::ExtractTo => some && is_free && self.has_archives(),
             Do::Undo => is_free && self.actions.next_undo().is_some(),
             Do::Back => !self.back.is_empty(),
             Do::Forward => !self.forward.is_empty(),
@@ -191,6 +197,8 @@ impl Window {
             Do::Paste => self.paste_now(ctx),
             Do::CopyAcross => self.send_across(false, ctx),
             Do::MoveAcross => self.send_across(true, ctx),
+            Do::Extract => self.extract(false, ctx),
+            Do::ExtractTo => self.extract(true, ctx),
             Do::NewFolder => self.start_folder(),
             Do::Rename => self.start_naming(),
             Do::Delete => self.delete(false, ctx),
@@ -265,6 +273,32 @@ impl Window {
             self.pending = Some(*action);
         }
         ctx.request_repaint();
+    }
+
+    /// Whether only archives are selected.
+    fn has_archives(&self) -> bool {
+        self.shown().is_some_and(|answer| {
+            let rows = self.selection.rows().map(|row| answer.found.row(row));
+            extracting::are_archives(rows.map(|row| (row.name, row.is_dir)))
+        })
+    }
+
+    fn extract(&mut self, asks: bool, ctx: &egui::Context) {
+        let Some(archives) = self.chosen() else { return };
+        self.naming = None;
+        self.problems.clear();
+        self.hint = None;
+        let mut question = extracting::Question::new(archives, None);
+        if asks {
+            // The other side is where it is most likely to go. A search has no folder, but the archive does.
+            let beside = || question.archives.first()?.path.parent();
+            let other = self.other_place().flatten().or_else(beside).map(Path::to_owned);
+            let folder = other.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+            question.ask(extracting::About::Folder, folder, None);
+            self.extracting = Some(question);
+        } else {
+            self.actions.extract(question, ctx);
+        }
     }
 
     fn send_across(&mut self, is_move: bool, ctx: &egui::Context) {
