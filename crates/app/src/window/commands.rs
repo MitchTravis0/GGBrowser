@@ -84,8 +84,8 @@ const ALL: [(Do, &str, &str); 39] = [
     (Do::SetUp, "Set up or update search", ""),
     (Do::RemoveSearch, "Remove search from this PC", ""),
     (Do::CheckUpdates, "Check for updates", ""),
-    (Do::UpdatesOn, "Turn on automatic updates", ""),
-    (Do::UpdatesOff, "Turn off automatic updates", ""),
+    (Do::UpdatesOn, "Turn on automatic update checks", ""),
+    (Do::UpdatesOff, "Turn off automatic update checks", ""),
 ];
 
 /// The menu of a file, in groups.

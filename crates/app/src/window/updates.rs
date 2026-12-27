@@ -1,7 +1,7 @@
 //! Asking once whether to look for new versions, and telling about one.
 
 use super::*;
-use crate::updates::{News, Stage, Version, page};
+use crate::updates::{News, Package, Stage, Version, page};
 
 /// How often it looks by itself.
 const DAY: i64 = 24 * 60 * 60;
@@ -12,6 +12,7 @@ enum Choice {
     Decide(bool),
     Install,
     Read(Version),
+    Copy(String),
     Skip(Version),
     Later,
 }
@@ -34,7 +35,11 @@ impl Window {
         self.settings.edit(Edit::Updates(by_itself));
         self.hint = Some(
             if by_itself {
-                "GGBrowser looks for a new version once a day, and asks before installing it."
+                if self.updates.as_ref().is_some_and(|updates| updates.package().is_some()) {
+                    "GGBrowser looks for a new version once a day, and tells you if there is one."
+                } else {
+                    "GGBrowser looks for a new version once a day, and asks before installing it."
+                }
             } else {
                 "GGBrowser only looks for a new version when you choose “Check for updates” (Ctrl+K)."
             }
@@ -102,6 +107,7 @@ impl Window {
             let text = egui::RichText::new(text).color(colors.back);
             ui.add_enabled(is_free, Button::new(text).fill(colors.accent)).clicked()
         };
+        let package = updates.package();
         let mut choice = None;
         let mut strip = |ui: &mut Ui, draw: &mut dyn FnMut(&mut Ui, &mut Option<Choice>)| {
             let frame = egui::Frame::new().fill(colors.side).inner_margin(10.0).corner_radius(10.0);
@@ -116,11 +122,24 @@ impl Window {
                 let is_free = !self.actions.busy();
                 strip(ui, &mut |ui, choice| {
                     words(ui, format!("GGBrowser {version} is available. You have {}.", Version::ours()));
-                    if main(ui, "Install and reopen", is_free) {
+                    let mut read = "What's new";
+                    if let Some(package) = package {
+                        let (how, command) = package.how(version);
+                        words(ui, how.into());
+                        // The command is easier to read in one piece.
+                        ui.end_row();
+                        ui.add(egui::Label::new(egui::RichText::new(&command).monospace().color(colors.ink)).wrap());
+                        if main(ui, "Copy the command", true) {
+                            *choice = Some(Choice::Copy(command));
+                        }
+                        if package == Package::Deb {
+                            read = "Open the download page";
+                        }
+                    } else if main(ui, "Install and reopen", is_free) {
                         *choice = Some(Choice::Install);
                     }
                     for (text, one) in [
-                        ("What's new", Choice::Read(version)),
+                        (read, Choice::Read(version)),
                         ("Skip this version", Choice::Skip(version)),
                         ("Later", Choice::Later),
                     ] {
@@ -148,12 +167,16 @@ impl Window {
             // Not at the same time as the question about search.
             _ if self.settings.updates().is_none() && !self.is_welcome() => {
                 strip(ui, &mut |ui, choice| {
-                    words(
-                        ui,
-                        "Turn on automatic updates? GGBrowser then asks GitHub once a day whether there is a new \
-                         version, and asks you before installing it. It sends nothing about you or your files."
-                            .into(),
+                    let (question, then) = if package.is_some() {
+                        ("Look for new versions automatically?", "shows you how to install it")
+                    } else {
+                        ("Turn on automatic updates?", "asks you before installing it")
+                    };
+                    let text = format!(
+                        "{question} GGBrowser then asks GitHub once a day whether there is a new version, and {then}. \
+                         It sends nothing about you or your files."
                     );
+                    words(ui, text);
                     if main(ui, "Turn on", true) {
                         *choice = Some(Choice::Decide(true));
                     }
@@ -166,6 +189,7 @@ impl Window {
         }
         let Some(choice) = choice else { return };
         let ctx = ui.ctx().clone();
+        let stays = matches!(choice, Choice::Read(_) | Choice::Copy(_));
         match choice {
             Choice::Decide(by_itself) => self.update_by_itself(by_itself, &ctx),
             Choice::Install => {
@@ -178,13 +202,17 @@ impl Window {
                     self.hint = Some(format!("Can't open the web page: {error}"));
                 }
             }
+            Choice::Copy(command) => {
+                ctx.copy_text(command);
+                self.hint = Some("Copied. Paste it in a terminal.".into());
+            }
             Choice::Skip(version) => {
                 self.settings.edit(Edit::Skip(version));
                 self.is_update_later = true;
             }
             Choice::Later => self.is_update_later = true,
         }
-        if !matches!(choice, Choice::Read(_)) {
+        if !stays {
             // The button is gone, and the keys go back to the search box.
             ctx.memory_mut(|memory| {
                 if let Some(focused) = memory.focused() {

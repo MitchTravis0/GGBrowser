@@ -22,6 +22,8 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 put() { install -D -m "$1" "$2" "$root/$3"; }
 bash installer/linux/install-files.sh "$programs" "$root"
+# By this the app knows how it is updated.
+echo deb > "$root/usr/lib/ggbrowser/package"
 strip --strip-unneeded "$root/usr/bin/ggbrowser" "$root/usr/lib/ggbrowser/ggb-service"
 put 644 LICENSE usr/share/doc/ggbrowser/copyright
 put 644 "$licences" usr/share/doc/ggbrowser/THIRD-PARTY.txt
@@ -37,7 +39,7 @@ Version: $version
 Architecture: amd64
 Maintainer: GGBrowser contributors <48498061+MitchTravis0@users.noreply.github.com>
 Installed-Size: $size
-Depends: libc6 (>= $needed), libfontconfig1, libgcc-s1,
+Depends: ca-certificates, curl, libc6 (>= $needed), libfontconfig1, libgcc-s1,
  libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0,
  libxkbcommon-x11-0, libxrender1, xdg-utils
 Section: utils

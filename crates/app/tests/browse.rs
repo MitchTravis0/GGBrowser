@@ -22,7 +22,7 @@ use ggb_app::search::{Found, Source};
 use ggb_app::setup::{Answer, Installer, Progress, StandIn};
 use ggb_app::trash::{self, Chosen};
 use ggb_app::unfinished::List;
-use ggb_app::updates::{self, Version};
+use ggb_app::updates::{self, Package, Version};
 use ggb_app::window::{Do, Options, ROW, Window};
 use ggb_core::{By, Entry, IndexBuilder, Order};
 
@@ -2961,6 +2961,43 @@ fn with_updates(folder: &Path, updater: Arc<updates::StandIn>) -> User {
     );
     user.wait("the first list", |window| window.shown().is_some());
     user
+}
+
+/// Packages are updated by the system, so the window only says how.
+#[test]
+fn updates_of_a_package() {
+    let commands = [
+        (Package::Deb, "sudo apt install ./ggbrowser_9.0.0_amd64.deb", "Open the download page"),
+        (Package::ArchGit, "git pull && makepkg -si", "What's new"),
+    ];
+    for (package, command, page) in commands {
+        let folder = Folder::new("updates-package");
+        let mut updater = updates::StandIn::new(Version(9, 0, 0), Duration::from_millis(30));
+        updater.package = Some(package);
+        // Would show if it were ever asked to.
+        updater.installs.lock().unwrap().push(Err(io::Error::other("it installed something")));
+        let updater = Arc::new(updater);
+        let mut user = with_updates(&folder.0, updater.clone());
+        assert_eq!(updater.finds.lock().unwrap().len(), 1, "it looked without being allowed to");
+        user.click_text("Turn on");
+        user.wait("the promise", |window| window.status().ends_with("tells you if there is one."));
+        for text in [command, page, "Skip this version", "Later"] {
+            user.find_text(text);
+        }
+        assert!(user.see_text("Install and reopen").is_none());
+        let at = user.find_text("Copy the command");
+        user.frame(vec![Event::PointerMoved(at)]);
+        let button =
+            |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: NONE };
+        user.frame(vec![button(true)]);
+        assert_eq!(clipboard(&mut user, button(false)).as_deref(), Some(command));
+        user.wait("the hint", |window| window.status() == "Copied. Paste it in a terminal.");
+        // It stays until the user is done with it.
+        user.click_text("Later");
+        user.settle();
+        assert!(user.see_text(command).is_none());
+        assert_eq!(updater.installs.lock().unwrap().len(), 1);
+    }
 }
 
 /// It asks once, goes online only if it may, and installs only on a click.

@@ -9,7 +9,7 @@ arch=(x86_64)
 url=https://github.com/MitchTravis0/GGBrowser
 license=(Apache-2.0)
 # The window loads most of these by name when it starts.
-depends=(fontconfig gcc-libs glibc libglvnd libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 libxrender wayland xdg-utils)
+depends=(curl fontconfig gcc-libs glibc libglvnd libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 libxrender wayland xdg-utils)
 makedepends=(cargo git)
 provides=(ggbrowser)
 conflicts=(ggbrowser)
@@ -36,5 +36,7 @@ build() {
 package() {
     cd ggbrowser
     bash installer/linux/install-files.sh target/release "$pkgdir"
+    # By this the app knows how it is updated.
+    echo arch-git > "$pkgdir/usr/lib/ggbrowser/package"
     install -D -m 644 README.md "$pkgdir/usr/share/doc/ggbrowser/README.md"
 }

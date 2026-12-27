@@ -51,7 +51,8 @@ fn main() -> ExitCode {
             continue;
         }
         if arg == "--try-update" {
-            let trial = updates::StandIn::new(updates::Version(9, 0, 0), Duration::from_secs(2));
+            let mut trial = updates::StandIn::new(updates::Version(9, 0, 0), Duration::from_secs(2));
+            trial.package = cfg!(target_os = "linux").then_some(updates::Package::Deb);
             options.updates = Some(Arc::new(trial));
             continue;
         }
@@ -75,10 +76,15 @@ fn main() -> ExitCode {
         }
     }
     // Not while testing with something else than the usual service.
-    #[cfg(windows)]
     if options.setup.is_none() && options.source.is_none() && options.measure.is_none() && options.picture.is_none() {
-        options.setup = Some(Arc::new(setup::Real));
-        options.updates = updates::Real::new().map(|real| Arc::new(real) as _);
+        #[cfg(windows)]
+        {
+            options.setup = Some(Arc::new(setup::Real));
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if options.updates.is_none() {
+            options.updates = updates::Real::new().map(|real| Arc::new(real) as _);
+        }
     }
     process::no_disk_dialogs();
     #[cfg(windows)]

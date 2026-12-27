@@ -46,12 +46,74 @@ pub fn page(version: Version) -> String {
     format!("https://github.com/MitchTravis0/GGBrowser/releases/tag/v{version}")
 }
 
-/// Both are called on another thread, and may take long.
+/// The first signed line, which also says how to read the rest.
+const FIRST_LINE: &str = "ggbrowser update 1";
+/// Of the text, and of the setup file.
+const MOST_TEXT: usize = 4096;
+const MOST: usize = 200 << 20;
+
+/// Reads the text about a version, without its signature.
+fn describe(signed: &str) -> Option<New> {
+    let mut lines = signed.lines();
+    (lines.next()? == FIRST_LINE).then_some(())?;
+    let version = Version::read(lines.next()?.strip_prefix("version ")?)?;
+    let size = lines.next()?.strip_prefix("size ")?.parse().ok().filter(|size| (1..=MOST).contains(size))?;
+    let hash = bytes(lines.next()?.strip_prefix("sha256 ")?)?;
+    Some(New { version, size, hash })
+}
+
+/// From hexadecimal digits.
+fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut all = [0; N];
+    for (at, one) in all.iter_mut().enumerate() {
+        *one = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
+    }
+    Some(all)
+}
+
+/// What installed this app, if that also has to update it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Package {
+    /// For Debian, Ubuntu and systems based on them.
+    Deb,
+    /// Built by the user with `makepkg` from the newest state.
+    ArchGit,
+}
+
+impl Package {
+    pub fn read(name: &str) -> Option<Self> {
+        match name.trim_end() {
+            "deb" => Some(Self::Deb),
+            "arch-git" => Some(Self::ArchGit),
+            _ => None,
+        }
+    }
+
+    /// What the user does to get this version, and the command for it.
+    pub fn how(self, new: Version) -> (&'static str, String) {
+        match self {
+            Self::Deb => (
+                "Download the .deb file, then run this in the folder where it is:",
+                format!("sudo apt install ./ggbrowser_{new}_amd64.deb"),
+            ),
+            Self::ArchGit => ("Run this in the folder where you built it:", "git pull && makepkg -si".into()),
+        }
+    }
+}
+
+/// Checking and installing happen on another thread, and may take long.
 pub trait Updater: Send + Sync {
     fn check(&self) -> io::Result<Option<New>>;
     /// Calls `asking` once everything is there and the system asks for permission. If it works, the installer closes
     /// this window. `false` if nothing was installed, usually because the user said no.
     fn install(&self, new: &New, asking: &dyn Fn()) -> io::Result<bool>;
+    /// If this app can't replace itself. Then it only says how to update, and never installs.
+    fn package(&self) -> Option<Package> {
+        None
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -93,6 +155,10 @@ impl Updates {
         });
     }
 
+    pub fn package(&self) -> Option<Package> {
+        self.updater.package()
+    }
+
     /// Does nothing while something is going on.
     pub fn check(&mut self, by_hand: bool, ctx: &egui::Context) {
         if matches!(self.stage, Stage::Idle | Stage::Found(_)) {
@@ -102,7 +168,9 @@ impl Updates {
     }
 
     pub fn install(&mut self, ctx: &egui::Context) {
-        if let Stage::Found(new) = &self.stage {
+        if self.package().is_none()
+            && let Stage::Found(new) = &self.stage
+        {
             let new = new.clone();
             self.stage = Stage::Loading(new.clone());
             self.on_a_thread(ctx, move |updater, tell| {
@@ -134,12 +202,13 @@ pub struct StandIn {
     /// The same for what comes of installing.
     pub installs: std::sync::Mutex<Vec<io::Result<bool>>>,
     pub takes: std::time::Duration,
+    pub package: Option<Package>,
 }
 
 impl StandIn {
     pub fn new(version: Version, takes: std::time::Duration) -> Self {
         let new = New { version, size: 1, hash: [0; 32] };
-        Self { finds: vec![Ok(Some(new))].into(), installs: Vec::new().into(), takes }
+        Self { finds: vec![Ok(Some(new))].into(), installs: Vec::new().into(), takes, package: None }
     }
 }
 
@@ -153,6 +222,207 @@ impl Updater for StandIn {
         asking();
         std::thread::sleep(self.takes);
         self.installs.lock().unwrap().pop().unwrap_or(Ok(false))
+    }
+
+    fn package(&self) -> Option<Package> {
+        self.package
+    }
+}
+
+/// Learns about releases from GitHub. The package of the system installs them, so nothing is downloaded here.
+#[cfg(target_os = "linux")]
+pub use looking::Real;
+
+#[cfg(target_os = "linux")]
+mod looking {
+    use std::io::{self, Read};
+    use std::process::{Command, Stdio};
+
+    use super::{MOST_TEXT, New, Package, Updater, Version, describe};
+
+    /// Every package of ours has this file, with the name of its kind.
+    const KIND: &str = "/usr/lib/ggbrowser/package";
+
+    pub struct Real {
+        /// Without `/` at the end.
+        page: String,
+        protocol: &'static str,
+        ours: Version,
+        package: Package,
+    }
+
+    impl Real {
+        /// `None` if this app isn't from one of our packages, because then we don't know how it is updated.
+        pub fn new() -> Option<Self> {
+            (std::env::current_exe().ok()?.to_str()? == "/usr/bin/ggbrowser").then_some(())?;
+            Some(Self {
+                page: "https://github.com/MitchTravis0/GGBrowser/releases".into(),
+                protocol: "=https",
+                ours: Version::ours(),
+                package: Package::read(&std::fs::read_to_string(KIND).ok()?)?,
+            })
+        }
+
+        /// With the program `curl`, which our packages ask for. It knows the certificates and proxies of the system.
+        fn get(&self, path: &str) -> io::Result<Vec<u8>> {
+            let mut curl = Command::new("curl")
+                // First, or it would read the user's own settings for it.
+                .args(["--disable", "--silent", "--fail", "--location", "--max-redirs", "5"])
+                // Also where it is led from there.
+                .args(["--proto", self.protocol])
+                .args(["--connect-timeout", "15", "--max-time", "30", "--user-agent", "GGBrowser"])
+                .args(["--write-out", "%{stderr}%{http_code}"])
+                .arg(format!("{}/{path}", self.page))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::NotFound => io::Error::other("the program curl is missing"),
+                    _ => error,
+                })?;
+            let mut text = Vec::new();
+            let read = curl.stdout.take().expect("it is piped").take(MOST_TEXT as u64 + 1).read_to_end(&mut text);
+            if text.len() > MOST_TEXT {
+                let _ = curl.kill();
+            }
+            let output = curl.wait_with_output()?;
+            read?;
+            if text.len() > MOST_TEXT {
+                return Err(io::Error::other("the answer is too long"));
+            }
+            let status = String::from_utf8_lossy(&output.stderr);
+            Err(io::Error::other(match output.status.code() {
+                Some(0) => return Ok(text),
+                Some(22) if status.ends_with("404") => return Err(io::ErrorKind::NotFound.into()),
+                Some(22) => format!("GitHub answered with error {}", status.trim()),
+                Some(5..=7) => "there is no connection to GitHub".into(),
+                Some(28) => "GitHub takes too long to answer".into(),
+                Some(35 | 51 | 58 | 60 | 77 | 83) => "the connection to GitHub isn't secure".into(),
+                code => format!("the connection failed (error {})", code.unwrap_or(-1)),
+            }))
+        }
+    }
+
+    impl Updater for Real {
+        fn check(&self) -> io::Result<Option<New>> {
+            let text = match self.get("latest/download/update.txt") {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::other("there is no release to compare with"));
+                }
+                text => text?,
+            };
+            // The first line is the signature. It isn't needed, because all that is used is the number of the version:
+            // nothing is installed from here, and the commands that we show don't come from there.
+            let text = String::from_utf8(text).ok();
+            let new = text.as_deref().and_then(|text| describe(text.split_once('\n')?.1));
+            let new = new.ok_or_else(|| io::Error::other("the description of the newest version can't be read"))?;
+            Ok((new.version > self.ours).then_some(new))
+        }
+
+        fn install(&self, _: &New, _: &dyn Fn()) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn package(&self) -> Option<Package> {
+            Some(self.package)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        use super::*;
+
+        /// Answers each request with the next of these, and gives an updater that asks there.
+        fn serve(answers: Vec<String>) -> Real {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let page = format!("http://{}/releases", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for answer in answers {
+                    let mut stream = listener.accept().unwrap().0;
+                    let lines = BufReader::new(stream.try_clone().unwrap()).lines().map(Result::unwrap);
+                    let lines: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+                    assert!(lines[0].starts_with("GET /releases/latest/download/update.txt "), "{}", lines[0]);
+                    // It says nothing about the user or the system.
+                    let names: Vec<String> =
+                        lines[1..].iter().map(|line| line.split(':').next().unwrap().to_lowercase()).collect();
+                    assert_eq!(names, ["host", "user-agent", "accept"]);
+                    assert!(lines.iter().any(|line| line.ends_with(": GGBrowser")));
+                    // The other side may have had enough.
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+            Real { page, protocol: "=http", ours: Version(0, 2, 0), package: Package::Deb }
+        }
+
+        fn ok(text: &str) -> String {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+        }
+
+        #[test]
+        fn looks_for_a_version() {
+            let text = |version: &str| {
+                format!(
+                    "{}\nggbrowser update 1\nversion {version}\nsize 5\nsha256 {}\n",
+                    "a".repeat(128),
+                    "b".repeat(64)
+                )
+            };
+            let error = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let endless = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", "x".repeat(1 << 20));
+            let elsewhere = |to: &str| {
+                format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            };
+            let real = serve(vec![
+                ok(&text("0.10.0")),
+                ok(&text("0.2.0")),
+                ok(&text("0.1.9")),
+                elsewhere("/releases/latest/download/update.txt?again"),
+            ]);
+            assert_eq!(real.check().unwrap().unwrap().version, Version(0, 10, 0));
+            // Not for the same version or an older one.
+            assert_eq!(real.check().unwrap(), None);
+            assert_eq!(real.check().unwrap(), None);
+            drop(real);
+
+            let bad = [
+                (error("404 Not Found"), "no release"),
+                (error("503 Busy"), "error 503"),
+                (endless, "too long"),
+                (ok(""), "can't be read"),
+                (ok("<html>\nSign in to this network"), "can't be read"),
+                (ok(&text("9.0.0; rm -rf ~")), "can't be read"),
+                (ok(&text("9.0.0").replace("update 1", "update 2")), "can't be read"),
+                // Never to another kind of address, such as a file.
+                (elsewhere("file:///etc/passwd"), "failed (error 1)"),
+            ];
+            let real = serve(bad.iter().map(|(answer, _)| answer.clone()).collect());
+            for (_, words) in &bad {
+                let error = real.check().unwrap_err().to_string();
+                assert!(error.contains(words), "{words}: {error}");
+            }
+            // Nobody listens there any more.
+            let gone = Real { page: "http://127.0.0.1:1/releases".into(), ..real };
+            assert!(gone.check().unwrap_err().to_string().contains("no connection"));
+        }
+
+        #[test]
+        fn only_for_our_packages() {
+            // This test isn't the installed app.
+            assert!(Real::new().is_none());
+        }
+
+        /// Goes online, so only when wanted.
+        #[test]
+        #[ignore = "asks GitHub"]
+        fn a_real_download() {
+            let page = "https://github.com/MitchTravis0/GGBrowser/releases".into();
+            let real = Real { page, protocol: "=https", ours: Version(0, 0, 0), package: Package::Deb };
+            assert!(real.check().unwrap().unwrap().version >= Version(0, 1, 0));
+        }
     }
 }
 
@@ -173,14 +443,10 @@ mod real {
     use windows_sys::Win32::Security::Cryptography::*;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    use super::{New, Updater, Version};
+    use super::{MOST, MOST_TEXT, New, Updater, Version, bytes};
 
     /// The public half of the key that signs releases: X and Y of a point on P-256.
     const KEY: &str = include_str!("../../../installer/update-key.txt");
-    const FIRST_LINE: &str = "ggbrowser update 1";
-    /// Of the text, and of the setup file.
-    const MOST_TEXT: usize = 4096;
-    const MOST: usize = 200 << 20;
     /// For a whole download.
     const LONGEST: Duration = Duration::from_secs(15 * 60);
 
@@ -335,15 +601,10 @@ mod real {
         if !is_signed(signed, &signature, key)? {
             return Err(wrong());
         }
-        let read = || {
-            let mut lines = std::str::from_utf8(signed).ok()?.lines();
-            (lines.next()? == FIRST_LINE).then_some(())?;
-            let version = Version::read(lines.next()?.strip_prefix("version ")?)?;
-            let size = lines.next()?.strip_prefix("size ")?.parse().ok().filter(|size| (1..=MOST).contains(size))?;
-            let hash = bytes(lines.next()?.strip_prefix("sha256 ")?)?;
-            Some(New { version, size, hash })
-        };
-        read().ok_or_else(|| io::Error::other("this version is too old to read the description of the new one"))
+        std::str::from_utf8(signed)
+            .ok()
+            .and_then(super::describe)
+            .ok_or_else(|| io::Error::other("this version is too old to read the description of the new one"))
     }
 
     fn sha256(bytes: &[u8]) -> io::Result<[u8; 32]> {
@@ -381,18 +642,6 @@ mod real {
             BCryptDestroyKey(handle);
             Ok(status == 0)
         }
-    }
-
-    /// From hexadecimal digits.
-    fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
-        if text.len() != 2 * N || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut all = [0; N];
-        for (at, one) in all.iter_mut().enumerate() {
-            *one = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
-        }
-        Some(all)
     }
 
     struct Handle(*mut core::ffi::c_void);
