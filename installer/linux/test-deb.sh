@@ -6,18 +6,29 @@ set -euxo pipefail
 service=/usr/lib/ggbrowser/ggb-service
 install() { ${GGB_INSTALL:-apt-get install -y --reinstall} "$1" > /dev/null; }
 ready() {
-    for _ in $(seq 300); do
+    { set +x; } 2> /dev/null
+    # Reading a big drive for the first time can take minutes.
+    for try in $(seq 1200); do
         # Every drive, because a small one is ready long before the one with the system.
         if states=$($service status 2> /dev/null) && [ -n "$states" ] && ! grep -qv "Ready$" <<< "$states"; then
-            echo "$states"
+            echo "ready after $((try / 2)) s"
+            progress
+            journalctl --no-pager -o cat -u ggbrowser | grep ' ready, '
+            set -x
             return
         fi
-        sleep .2
+        # Whether it goes on, or is stuck.
+        [ $((try % 60)) != 0 ] || progress
+        sleep .5
     done
     $service status || true
-    systemctl status --no-pager ggbrowser || true
     journalctl --no-pager -u ggbrowser
     return 1
+}
+progress() {
+    local id
+    id=$(systemctl show -P MainPID ggbrowser)
+    echo "$(grep read_bytes "/proc/$id/io"), $(grep VmHWM "/proc/$id/status"), processor $(ps -o cputimes= -p "$id") s"
 }
 # Bash goes on after a failed line that starts with an exclamation mark, but not after this.
 not() { ! "$@"; }
