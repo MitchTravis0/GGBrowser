@@ -70,6 +70,7 @@ pub struct CopyList {
 const COPY_HEADER: &str = "ggbrowser copying 3";
 const MOVE_HEADER: &str = "ggbrowser moving 3";
 const EXTRACT_HEADER: &str = "ggbrowser extracting 1";
+const PACK_HEADER: &str = "ggbrowser packing 1";
 /// Without the lines about files that are set aside.
 const OLD_HEADERS: [&str; 2] = ["ggbrowser copying 2", "ggbrowser moving 2"];
 
@@ -82,6 +83,11 @@ impl CopyList {
     /// For the one folder that an archive is extracted into.
     pub(crate) fn extracting(folder: &Path) -> io::Result<Self> {
         Self::begin(folder, 1, EXTRACT_HEADER)
+    }
+
+    /// For one archive.
+    pub(crate) fn packing(folder: &Path) -> io::Result<Self> {
+        Self::begin(folder, 1, PACK_HEADER)
     }
 
     fn begin(folder: &Path, total: usize, header: &str) -> io::Result<Self> {
@@ -362,7 +368,7 @@ struct Copying {
 }
 
 fn read_copy(text: &str) -> Option<Copying> {
-    let headers = [COPY_HEADER, MOVE_HEADER, EXTRACT_HEADER].into_iter().chain(OLD_HEADERS);
+    let headers = [COPY_HEADER, MOVE_HEADER, EXTRACT_HEADER, PACK_HEADER].into_iter().chain(OLD_HEADERS);
     let mut lines = headers.into_iter().find_map(|header| text.strip_prefix(header))?.trim_start().lines();
     let mut list = Copying { total: lines.next()?.parse().ok()?, ..Copying::default() };
     for line in lines {
@@ -440,6 +446,7 @@ pub enum What {
     Copy,
     Move,
     Extract,
+    Pack,
 }
 
 /// Files that were being replaced, and can still be replaced or not.
@@ -568,7 +575,12 @@ impl Left {
                 }
                 Some(who) => patiently(|| system::remove_name(path, who)),
                 // It ended right after making the folder. Works only if nothing is in it.
-                None if self.what == What::Extract && fs::remove_dir(crate::folder::literal(path)).is_ok() => Ok(()),
+                None if self.what == What::Extract && fs::remove_dir(literal(path)).is_ok() => Ok(()),
+                None if self.what == What::Pack
+                    && fs::symlink_metadata(literal(path)).is_ok_and(|data| data.len() == 0) =>
+                {
+                    patiently(|| Ok(fs::remove_file(literal(path))?))
+                }
                 None => {
                     problems.push(format!(
                         "{} is probably the start of a copy, but that isn't certain, so it was left alone. If it is empty, you can delete it.",
@@ -608,6 +620,7 @@ pub fn left(folder: &Path) -> Vec<Left> {
                 let what = match () {
                     () if text.starts_with("ggbrowser moving") => What::Move,
                     () if text.starts_with(EXTRACT_HEADER) => What::Extract,
+                    () if text.starts_with(PACK_HEADER) => What::Pack,
                     () => What::Copy,
                 };
                 return Some(Left {

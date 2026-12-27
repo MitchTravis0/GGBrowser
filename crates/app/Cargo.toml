@@ -24,14 +24,20 @@ required-features = ["own-service"]
 [dependencies]
 # Without "links". The only web page is opened by `open::web`.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
-# Archives. Only their decoders are used: where a file goes is decided by `archive.rs`, never by them.
+# Archives. Where a file goes is decided by `archive.rs`, never by them.
 bzip2 = "0.6.1"
 flate2 = "1.1.11"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization", "xz"] }
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "brotli", "bzip2", "deflate", "lz4", "ppmd", "zstd"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "brotli", "bzip2", "compress", "deflate", "lz4", "ppmd", "zstd"] }
 tar = { version = "0.4.47", default-features = false }
 zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "deflate64", "zstd"] }
-zstd = "0.14.6"
+zstd = { version = "0.14.6", features = ["zstdmt"] }
+# To encrypt ZIP files. `zip` brings the same versions.
+aes = "0.9"
+getrandom = "0.4"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+sha1 = "0.11"
 ggb-core = { path = "../core" }
 ggb-platform = { path = "../platform" }
 ggb-service = { path = "../service" }

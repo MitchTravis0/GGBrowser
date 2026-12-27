@@ -3,11 +3,50 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 
+use eframe::egui;
+
+use crate::folder;
 use crate::open::Owner;
 
 /// Starts in a folder. `None` if the user closed it without choosing.
 pub type Picker = Arc<dyn Fn(&Path, Owner) -> io::Result<Option<PathBuf>> + Send + Sync>;
+
+/// The window of the system, while it is open for a box with a path.
+#[derive(Default)]
+pub(crate) struct Picking(Option<Receiver<io::Result<Option<PathBuf>>>>);
+
+impl Picking {
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Starts at the typed folder, or else at the other one.
+    pub(crate) fn open(&mut self, ctx: &egui::Context, picker: &Picker, typed: &str, or: Option<&Path>) {
+        let (send, receive) = channel();
+        self.0 = Some(receive);
+        let start = folder::typed(typed).or_else(|| or.map(Path::to_owned)).unwrap_or_default();
+        let (picker, ctx, owner) = (picker.clone(), ctx.clone(), Owner::this_window());
+        std::thread::spawn(move || {
+            // Fails if the question was closed meanwhile.
+            let _ = send.send(picker(&start, owner));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes over what was chosen. Returns whether the window has closed.
+    pub(crate) fn take(&mut self, text: &mut String, problem: &mut Option<String>) -> bool {
+        let Some(result) = self.0.as_ref().and_then(|picking| picking.try_recv().ok()) else { return false };
+        self.0 = None;
+        match result {
+            Ok(Some(folder)) => *text = folder.to_string_lossy().into_owned(),
+            Ok(None) => {}
+            Err(error) => *problem = Some(format!("Can't open the window to choose a folder: {error}")),
+        }
+        true
+    }
+}
 
 /// Waits for the user, so call this on a thread of its own.
 #[cfg(windows)]
@@ -30,7 +69,7 @@ pub fn pick(start: &Path, owner: Owner) -> io::Result<Option<PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
             let options = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
             dialog.SetOptions(dialog.GetOptions()? | options)?;
-            dialog.SetTitle(w!("Extract to"))?;
+            dialog.SetTitle(w!("Choose a folder"))?;
             dialog.SetOkButtonLabel(w!("Choose this folder"))?;
             // Otherwise it starts where it was the last time.
             if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start), None) {
@@ -88,7 +127,7 @@ pub fn pick(start: &Path, _: Owner) -> io::Result<Option<PathBuf>> {
         ("accept_label", Value::from("Choose this folder")),
         ("current_folder", Value::from(folder)),
     ]);
-    let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Extract to", options)).map_err(missing)?;
+    let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Choose a folder", options)).map_err(missing)?;
     let Some(answer) = answers.next() else { return Ok(None) };
     let body = answer.body();
     let (code, mut results): (u32, HashMap<String, OwnedValue>) = body.deserialize().map_err(missing)?;

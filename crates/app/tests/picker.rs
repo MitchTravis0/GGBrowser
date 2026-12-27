@@ -25,7 +25,7 @@ fn windows_shows_it() {
             GetWindowThreadProcessId(window, &mut process);
             let length = GetWindowTextW(window, title.as_mut_ptr(), 40) as usize;
             let is_ours = process == GetCurrentProcessId() && IsWindowVisible(window) != 0;
-            if is_ours && String::from_utf16_lossy(&title[..length]) == "Extract to" {
+            if is_ours && String::from_utf16_lossy(&title[..length]) == "Choose a folder" {
                 *(found as *mut HWND) = window;
                 return 0;
             }

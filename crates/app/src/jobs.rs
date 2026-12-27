@@ -15,6 +15,8 @@ use crate::archive::{self, Stop};
 use crate::copy::{self, Made, Moved};
 use crate::destroy;
 use crate::extracting::{self, About};
+use crate::pack::{self, Order};
+use crate::packing;
 use crate::question::Question;
 use crate::rename::{Naming, name_of};
 use crate::text;
@@ -55,6 +57,9 @@ pub enum Outcome {
     Extracted(Report),
     /// Where to, or the password.
     AsksToExtract(extracting::Question),
+    Packed(Report),
+    /// The folder is gone.
+    AsksToPack(packing::Question),
 }
 
 /// What came of an action, and what of it can be undone.
@@ -339,6 +344,32 @@ impl Actions {
         }
         let lists = self.lists.clone();
         self.start(ctx, "Extracting".into(), move |progress, show| extract(question, lists, progress, show));
+    }
+
+    /// Makes an archive.
+    pub fn pack(&mut self, order: Order, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let lists = self.lists.clone();
+        self.start(ctx, "Compressing".into(), move |progress, show| {
+            let mut report = Report::default();
+            match pack::pack(&order, lists.as_deref(), progress, show) {
+                Ok((made, problems)) => {
+                    report.done.push(made.path.clone());
+                    report.problems = problems;
+                    return (Outcome::Packed(report), Some(copied(vec![made])));
+                }
+                Err(Stop::Cancelled) => {}
+                Err(Stop::NoFolder) => {
+                    let question = packing::Question::again(order, "This folder doesn't exist.".into());
+                    return (Outcome::AsksToPack(question), None);
+                }
+                Err(Stop::Failed(why)) => report.problems.push(format!("No archive was made. {why}")),
+                Err(Stop::Password { .. }) => unreachable!("there is no wrong one for a new archive"),
+            }
+            (Outcome::Packed(report), None)
+        });
     }
 
     /// The user closed that question. What was extracted before it stays.

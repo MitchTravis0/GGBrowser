@@ -43,6 +43,24 @@ pub fn memory() -> u64 {
     0
 }
 
+/// Memory that no program uses now, in bytes.
+#[cfg(windows)]
+pub fn free_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the pointer is to a live local, which says how long it is.
+    let done = unsafe { GlobalMemoryStatusEx(&mut status) };
+    // What is promised to programs is limited, too.
+    (done != 0).then_some(status.ullAvailPhys.min(status.ullAvailPageFile))
+}
+
+#[cfg(not(windows))]
+pub fn free_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024)
+}
+
 /// Moves a time in seconds since 1970 to the clock on the wall here, with summer time as it was then.
 #[cfg(windows)]
 pub fn local_time(seconds: i64) -> i64 {

@@ -16,18 +16,23 @@ pub fn size(bytes: u64) -> String {
     if value < 9.95 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
 }
 
-/// Such as `2024-03-31 14:05`, for seconds since 1970.
-pub fn date(seconds: i64) -> String {
+/// Year, month and day, for days since 1970.
+pub(crate) fn date_of(day: i64) -> (i64, i64, i64) {
     // Howard Hinnant's algorithm, with years that begin in March.
-    let day = seconds.div_euclid(86_400) + 719_468;
-    let minute = seconds.rem_euclid(86_400) / 60;
+    let day = day + 719_468;
     let era = day.div_euclid(146_097);
     let of_era = day.rem_euclid(146_097);
     let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
     let of_year = of_era - (365 * year + year / 4 - year / 100);
     let month = (5 * of_year + 2) / 153;
     let (d, m) = (of_year - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
-    let year = year + era * 400 + i64::from(m <= 2);
+    (year + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Such as `2024-03-31 14:05`, for seconds since 1970.
+pub fn date(seconds: i64) -> String {
+    let (year, m, d) = date_of(seconds.div_euclid(86_400));
+    let minute = seconds.rem_euclid(86_400) / 60;
     format!("{year:04}-{m:02}-{d:02} {:02}:{:02}", minute / 60, minute % 60)
 }
 

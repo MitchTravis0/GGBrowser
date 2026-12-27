@@ -29,6 +29,7 @@ use crate::icons::{self, Icon};
 use crate::jobs::{Actions, Outcome, Report};
 use crate::measure::{Kind, Measure};
 use crate::open::{self, Owner};
+use crate::packing;
 use crate::picker::{self, Picker};
 use crate::pictures::Pictures;
 use crate::question::{self, Question};
@@ -217,6 +218,7 @@ pub struct Window {
     /// Whether to delete for good.
     destroying: Option<destroy::Question>,
     extracting: Option<extracting::Question>,
+    packing: Option<packing::Question>,
     /// What came of the first part of the same action, which went to the trash.
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
@@ -331,6 +333,7 @@ impl Window {
             question: None,
             destroying: None,
             extracting: None,
+            packing: None,
             first_part: None,
             closing: Closing::No,
             going: None,
@@ -703,6 +706,8 @@ impl Window {
             }
             Outcome::AsksToExtract(question) => self.extracting = Some(question),
             Outcome::Extracted(report) => self.extracted(report),
+            Outcome::AsksToPack(question) => self.packing = Some(question),
+            Outcome::Packed(report) => self.packed(report),
             Outcome::Copied(report) => self.copied(report, false),
             Outcome::Moved(report) => self.copied(report, true),
             Outcome::MoveUndone(report) => {
@@ -757,12 +762,40 @@ impl Window {
         let Some(mut question) = self.extracting.take() else { return };
         match question.show(ctx, &self.picker) {
             extracting::Choice::None => self.extracting = Some(question),
-            extracting::Choice::Extract => self.actions.extract(question, ctx),
+            extracting::Choice::Go => self.actions.extract(question, ctx),
             extracting::Choice::Cancel => match self.actions.leave_archives(question) {
                 Some(report) => self.extracted(report),
                 None => self.hint = Some("Nothing was extracted.".into()),
             },
         }
+    }
+
+    fn packed(&mut self, report: Report) {
+        self.seek_first(&report);
+        if report.done.is_empty() && report.problems.is_empty() {
+            self.hint = Some("Stopped. No archive was made.".into());
+        } else {
+            let how = match report.done.first().and_then(|first| first.parent()) {
+                Some(folder) if Some(folder) != self.place.as_deref() => format!("in “{}”", short_name(folder)),
+                _ => "here".into(),
+            };
+            self.tell(report, "Made", &how);
+        }
+        self.refresh();
+    }
+
+    /// Shows the question how to make an archive.
+    fn ask_to_pack(&mut self, ctx: &egui::Context) {
+        let Some(mut question) = self.packing.take() else { return };
+        match question.show(ctx, &self.picker) {
+            (_, Some(order)) => self.actions.pack(order, ctx),
+            (extracting::Choice::Cancel, _) => self.hint = Some("No archive was made.".into()),
+            _ => self.packing = Some(question),
+        }
+    }
+
+    pub fn packing(&self) -> Option<&packing::Question> {
+        self.packing.as_ref()
     }
 
     /// The question about archives that is open.
@@ -839,7 +872,11 @@ impl Window {
 
     /// Whether a question has to be answered first.
     fn is_asking(&self) -> bool {
-        self.question.is_some() || self.destroying.is_some() || self.extracting.is_some() || self.finder.is_some()
+        self.question.is_some()
+            || self.destroying.is_some()
+            || self.extracting.is_some()
+            || self.packing.is_some()
+            || self.finder.is_some()
     }
 
     /// The question that is open.
@@ -1685,6 +1722,9 @@ impl Window {
                 ),
             });
             let text = match what {
+                What::Pack => "The app ended early while making an archive. The originals are untouched. Tidying up removes \
+                               the unfinished archive."
+                    .into(),
                 What::Extract => "The app ended early while extracting an archive. The archive is untouched. Tidying up \
                                   removes the unfinished folder."
                     .into(),
@@ -2182,6 +2222,7 @@ impl Window {
         self.ask_about_names(&ctx);
         self.ask_to_delete(&ctx);
         self.ask_about_archives(&ctx);
+        self.ask_to_pack(&ctx);
         self.carry_on(ui);
         if self.pending.is_some() {
             ctx.request_repaint();

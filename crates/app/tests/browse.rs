@@ -18,6 +18,7 @@ use ggb_app::clipboard::{Clipboard, Content, Files};
 use ggb_app::drag::{Back, Dropped, Ended, Outside, Over};
 use ggb_app::folder::Browser;
 use ggb_app::open::Owner;
+use ggb_app::pack::Format;
 use ggb_app::search::{Found, Source};
 use ggb_app::setup::{Answer, Installer, Progress, StandIn};
 use ggb_app::trash::{self, Chosen};
@@ -3445,4 +3446,74 @@ fn paths_in_the_bar() {
         user.frame(vec![]);
         assert_eq!(user.window.status(), "Press Enter to go to this path.");
     }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn compressing() {
+    let (_folder, left, right) = two_places("compressing");
+    fs::create_dir(right.join("photos")).unwrap();
+    fs::write(right.join("photos/one.txt"), "one").unwrap();
+    fs::write(right.join("report.txt"), "report").unwrap();
+    let mut user = User::new(Some(right.clone()));
+    user.wait("the files", |window| window.shown().is_some_and(|answer| answer.found.len() >= 2));
+    let ctx = user.ctx.clone();
+    assert!(!user.window.can(Do::Compress));
+
+    // Only Enter: a ZIP with the same name, next to it.
+    user.click_text("photos");
+    user.window.run(Do::Compress, &ctx);
+    user.frame(vec![]);
+    user.frame(vec![]);
+    let question = user.window.packing().unwrap();
+    assert_eq!((&question.name[..], &question.into[..]), ("photos", right.to_str().unwrap()));
+    user.press(Key::Enter, NONE);
+    user.finish("Made “photos.zip” here.");
+    user.wait("the archive", |window| window.selected().is_some_and(|path| path.ends_with("photos.zip")));
+    assert!(right.join("photos/one.txt").exists());
+    user.press(Key::Z, CTRL);
+    user.finish("Moved “photos.zip” to the");
+    assert!(!right.join("photos.zip").exists());
+
+    // Everything else, only with the keyboard. First with mistakes.
+    user.click_text("report.txt");
+    user.window.run(Do::Compress, &ctx);
+    user.frame(vec![]);
+    user.frame(vec![]);
+    user.press(Key::A, CTRL);
+    user.type_text("a/b");
+    user.press(Key::Enter, NONE);
+    assert!(user.window.packing().unwrap().problem.is_some());
+    user.frame(vec![]);
+    user.press(Key::A, CTRL);
+    user.type_text("mine.7Z");
+    user.press(Key::Tab, NONE);
+    user.press(Key::A, CTRL);
+    user.type_text(left.to_str().unwrap());
+    // Past Browse and ZIP to 7z, and past tar.zst to the password.
+    for _ in 0..3 {
+        user.press(Key::Tab, NONE);
+    }
+    user.press(Key::Space, NONE);
+    assert_eq!(user.window.packing().unwrap().format, Format::SevenZip);
+    user.press(Key::Tab, NONE);
+    user.press(Key::Tab, NONE);
+    user.type_text("secret");
+    user.frame(vec![]);
+    user.press(Key::Tab, NONE);
+    user.type_text("secre");
+    user.press(Key::Enter, NONE);
+    assert_eq!(user.window.packing().unwrap().problem.as_deref(), Some("The two passwords aren't the same."));
+    // The keys are where the mistake is.
+    user.frame(vec![]);
+    user.type_text("t");
+    assert_eq!(user.window.packing().unwrap().again, "secret");
+    user.press(Key::Enter, NONE);
+    user.finish("Made “mine.7z” in “");
+    assert!(fs::read(left.join("mine.7z")).unwrap().starts_with(b"7z"));
+
+    user.window.run(Do::Compress, &ctx);
+    user.frame(vec![]);
+    user.press(Key::Escape, NONE);
+    assert!(user.window.packing().is_none() && user.window.status() == "No archive was made.");
 }

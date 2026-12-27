@@ -426,7 +426,7 @@ impl Task {
 }
 
 /// `report (2).txt`
-fn numbered(name: &OsStr, number: usize, is_dir: bool) -> OsString {
+pub(crate) fn numbered(name: &OsStr, number: usize, is_dir: bool) -> OsString {
     let path = Path::new(name);
     let (stem, ending) = match (path.file_stem(), path.extension()) {
         (Some(stem), Some(ending)) if !is_dir => (stem, Some(ending)),

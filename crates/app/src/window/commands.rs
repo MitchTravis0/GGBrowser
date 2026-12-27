@@ -15,6 +15,7 @@ pub enum Do {
     MoveAcross,
     Extract,
     ExtractTo,
+    Compress,
     NewFolder,
     Rename,
     Delete,
@@ -51,7 +52,7 @@ pub enum Do {
     UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 44] = [
+const ALL: [(Do, &str, &str); 45] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
@@ -62,6 +63,7 @@ const ALL: [(Do, &str, &str); 44] = [
     (Do::MoveAcross, "Move to the other side", ""),
     (Do::Extract, "Extract here", ""),
     (Do::ExtractTo, "Extract to…", ""),
+    (Do::Compress, "Compress…", ""),
     (Do::NewFolder, "New folder", "Ctrl+Shift+N"),
     (Do::Rename, "Rename", "F2"),
     (Do::Delete, "Delete", "Del"),
@@ -101,7 +103,7 @@ const ALL: [(Do, &str, &str); 44] = [
 /// The menu of a file, in groups.
 const MENU: [&[Do]; 6] = [
     &[Do::Open, Do::OpenInTab, Do::ShowInFolder],
-    &[Do::Extract, Do::ExtractTo],
+    &[Do::Extract, Do::ExtractTo, Do::Compress],
     &[Do::Cut, Do::Copy, Do::Paste],
     &[Do::CopyAcross, Do::MoveAcross],
     &[Do::Rename, Do::Delete, Do::DeleteForGood],
@@ -156,6 +158,7 @@ impl Window {
                 some && is_free && self.other_place().flatten().is_some_and(|other| Some(other) != self.place())
             }
             Do::Extract | Do::ExtractTo => some && is_free && self.has_archives(),
+            Do::Compress => some && is_free,
             Do::Undo => is_free && self.actions.next_undo().is_some(),
             Do::Back => !self.back.is_empty(),
             Do::Forward => !self.forward.is_empty(),
@@ -199,6 +202,7 @@ impl Window {
             Do::MoveAcross => self.send_across(true, ctx),
             Do::Extract => self.extract(false, ctx),
             Do::ExtractTo => self.extract(true, ctx),
+            Do::Compress => self.compress(),
             Do::NewFolder => self.start_folder(),
             Do::Rename => self.start_naming(),
             Do::Delete => self.delete(false, ctx),
@@ -299,6 +303,16 @@ impl Window {
         } else {
             self.actions.extract(question, ctx);
         }
+    }
+
+    fn compress(&mut self) {
+        let Some(chosen) = self.chosen() else { return };
+        self.naming = None;
+        self.problems.clear();
+        self.hint = None;
+        // Next to the originals, where people look for it.
+        let beside = chosen.first().and_then(|one| one.path.parent()).unwrap_or(Path::new("")).to_owned();
+        self.packing = Some(packing::Question::new(chosen, &beside));
     }
 
     fn send_across(&mut self, is_move: bool, ctx: &egui::Context) {

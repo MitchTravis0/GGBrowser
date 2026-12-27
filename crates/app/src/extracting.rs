@@ -1,15 +1,12 @@
 //! What the user is asked about archives: where to extract them, and the password.
 
-use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Button, Id, Modal, RichText, TextEdit};
 
 use crate::copy::Made;
 use crate::jobs::Report;
-use crate::open::Owner;
-use crate::picker::Picker;
+use crate::picker::{Picker, Picking};
 use crate::rename::name_of;
 use crate::text;
 use crate::theme;
@@ -35,8 +32,7 @@ pub struct Question {
     pub problem: Option<String>,
     show_password: bool,
     is_new: bool,
-    /// What the user chooses in the window of the system.
-    picking: Option<Receiver<io::Result<Option<PathBuf>>>>,
+    picking: Picking,
     /// From the archives before.
     pub(crate) made: Vec<Made>,
     pub(crate) report: Report,
@@ -44,7 +40,7 @@ pub struct Question {
 
 pub enum Choice {
     None,
-    Extract,
+    Go,
     Cancel,
 }
 
@@ -60,7 +56,7 @@ impl Question {
             problem: None,
             show_password: false,
             is_new: true,
-            picking: None,
+            picking: Picking::default(),
             made: Vec::new(),
             report: Report::default(),
         }
@@ -68,33 +64,6 @@ impl Question {
 
     pub(crate) fn ask(&mut self, about: About, text: String, problem: Option<String>) {
         (self.about, self.text, self.problem, self.is_new) = (about, text, problem, true);
-    }
-
-    /// Opens the window of the system to choose a folder.
-    fn browse(&mut self, ctx: &egui::Context, picker: &Picker) {
-        let (send, receive) = channel();
-        self.picking = Some(receive);
-        self.problem = None;
-        let typed = folder::typed(&self.text);
-        let start = typed.or_else(|| Some(self.archives.first()?.path.parent()?.to_owned())).unwrap_or_default();
-        let (picker, ctx, owner) = (picker.clone(), ctx.clone(), Owner::this_window());
-        std::thread::spawn(move || {
-            // Fails if the question was closed meanwhile.
-            let _ = send.send(picker(&start, owner));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Takes over what was chosen.
-    fn picked(&mut self) {
-        let Some(result) = self.picking.as_ref().and_then(|picking| picking.try_recv().ok()) else { return };
-        self.picking = None;
-        self.is_new = true;
-        match result {
-            Ok(Some(folder)) => self.text = folder.to_string_lossy().into_owned(),
-            Ok(None) => {}
-            Err(error) => self.problem = Some(format!("Can't open the window to choose a folder: {error}")),
-        }
     }
 
     /// Takes what is typed. `false` if it can't be right.
@@ -115,7 +84,7 @@ impl Question {
     }
 
     pub(crate) fn show(&mut self, ctx: &egui::Context, picker: &Picker) -> Choice {
-        self.picked();
+        self.is_new |= self.picking.take(&mut self.text, &mut self.problem);
         let what = match &self.archives[..] {
             [one] => format!("“{}”", name_of(&one.path)),
             more if self.about == About::Folder => format!("{} archives", text::count(more.len() as u64)),
@@ -145,20 +114,25 @@ impl Question {
                 let field = TextEdit::singleline(&mut self.text).password(is_secret).desired_width(width);
                 let field = ui.add(field).labelled_by(label.id);
                 if is_folder {
-                    browses = ui.add_enabled(self.picking.is_none(), Button::new("Browse…")).clicked();
+                    browses = ui.add_enabled(!self.picking.is_open(), Button::new("Browse…")).clicked();
                 }
                 field
             });
             let field = field.inner;
             if browses {
-                self.browse(ui.ctx(), picker);
+                self.problem = None;
+                let beside = self.archives.first().and_then(|one| one.path.parent());
+                self.picking.open(ui.ctx(), picker, &self.text, beside);
             }
             if std::mem::take(&mut self.is_new) {
                 field.request_focus();
             }
             let is_enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if self.about == About::Password {
-                ui.checkbox(&mut self.show_password, "Show the password");
+                ui.scope(|ui| {
+                    crate::packing::show_edges(ui);
+                    ui.checkbox(&mut self.show_password, "Show the password");
+                });
             }
             if let Some(problem) = &self.problem {
                 ui.label(RichText::new(problem).color(ui.visuals().error_fg_color));
@@ -166,7 +140,7 @@ impl Question {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if (ui.button(button).clicked() || is_enter) && self.answer() {
-                    choice = Choice::Extract;
+                    choice = Choice::Go;
                 } else if is_enter {
                     self.is_new = true;
                 }
