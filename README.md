@@ -1,17 +1,98 @@
-<h1><img src="assets/logo.svg" width="40" alt=""> GGBrowser</h1>
+<div align="center">
 
-A file browser for Windows and Linux where search is instant and is the main way to get around. Free and open source.
+<img src="assets/logo.svg" width="88" alt="">
 
-**Early days:** this is version 0.1, and hardly anyone has used it yet. Try file actions on unimportant files first, and keep backups.
+# GGBrowser
+
+**The file browser where search is instant.**
+
+Start typing and your files are there, from every built-in drive.<br>
+For Windows and Linux. Free and open source.
+
+[**Download for Windows**](https://github.com/MitchTravis0/GGBrowser/releases/latest) · [Install on Linux](#linux) · [How fast is it?](#how-fast-is-it)
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/search-light.png">
+  <img src="docs/search-dark.png" alt="Searching for “summer” finds folders, pictures, music and documents, with a preview of the selected picture">
+</picture>
+
+</div>
+
+| **7 ms** | **0.2 s** | **1.4 s** | **0** |
+|:---:|:---:|:---:|:---:|
+| from a key press to results, among 4 million files | from opening the app to the first results | to list 1.15 million files on a Linux PC | accounts, ads or telemetry |
+
+<sub>Typical times on our own PCs. [All numbers and how we measured them](#how-fast-is-it).</sub>
+
+> **Early days:** this is version 0.1, and hardly anyone has used it yet. Try file actions on unimportant files first, and keep backups.
 
 ## What it does
 
-- **Finds files as you type**, by name, on all built-in NTFS drives, and on ext4 and Btrfs on Linux. On a PC with 4 million files, answers take a fraction of a second.
-- **Filters:** `ext:pdf,docx`, `size:>10m`, `date:2024`, `under:"C:\My Files"`.
-- **Browses** with tabs, two folders side by side, a preview, a picture grid, pinned folders and drives.
-- **Works on files:** copy, move, rename, new folder, Recycle Bin and dragging, also to and from Explorer, with undo where that is possible.
-- **Works from the keyboard.** Ctrl+K lists every action.
-- **Stays on your PC:** no account, no telemetry. It only goes online to look for updates, and only if you allow that.
+**Finds files as you type.** By name, on all your built-in drives at once: NTFS on Windows, ext4 and Btrfs on Linux. Narrow it down with a click, or type filters such as `ext:pdf,docx`, `size:>10m`, `date:2024` or `under:"C:\My Files"`.
+
+**Shows you what's inside.** A preview beside the list, and a grid for folders full of pictures.
+
+![A folder of landscape pictures as a grid, with a preview of the selected one](docs/grid.png)
+
+**Makes tidying up easy.** Two folders side by side, tabs, pinned folders, and dragging, also to and from Explorer. Copy, move, rename and delete, with undo where that is possible.
+
+![Two folders side by side](docs/split.png)
+
+**Works without the mouse.** Ctrl+K lists every action with its key, so there is nothing to memorise.
+
+![The list of all actions, with their keys](docs/actions.png)
+
+**Stays on your PC.** It only goes online to look for updates, and only if you allow that. Everyone on a shared PC only finds files in folders that they are allowed to open.
+
+It comes in dark and light. The pictures show the real app with made-up files.
+
+## How fast is it?
+
+**On a Windows PC with 4.2 million files** on an NVMe SSD, a SATA SSD and a hard disk:
+
+| | |
+|---|---|
+| From a key press to results | 7 ms typically, 56 ms at worst |
+| From opening the app to the first results | 0.19 to 0.25 s |
+| Scrolling through 10,000 results | 144 frames a second, none late |
+| Listing all three drives for the first time | 23 to 27 s |
+| Starting again later | 3 s |
+| Memory | about 105 MB per million files, and 190 MB for the window |
+
+**On Linux:**
+
+| | |
+|---|---|
+| Listing 1.15 million files for the first time, on a PC with Omarchy | 1.4 s |
+| A new file shows up in search | after about 0.5 s |
+| Memory of the search service | about 130 MB for a million files |
+
+<details>
+<summary><b>The search engine alone, by kind of search</b></summary>
+
+One million made-up names, 1,000 searches of each kind (500 for typing). 95 of 100 searches were at least this fast:
+
+| Search | Time |
+|---|---|
+| Rare word | 0.5 ms |
+| Common word | 2.0 ms |
+| Several words | 1.8 ms |
+| `ext:` | 2.4 ms |
+| `size:` | 2.8 ms |
+| `date:` | 2.8 ms |
+| Typing a word | 3.1 ms |
+| One letter, a third of all names match | 5.1 ms |
+
+To repeat it on your PC:
+
+```sh
+cargo run --release -p ggb-bench -- generate --out million.ggb
+cargo run --release -p ggb-bench -- bench --index million.ggb
+```
+
+</details>
+
+<sub>Measured in December 2026 on a Ryzen 7 7800X3D with a 144 Hz screen. That is a fast PC, so expect more on older ones. The Omarchy row is from another PC, and the two below it are from Ubuntu inside Windows. Some of the drives had been read before, so the very first listing can take longer.</sub>
 
 ## Install
 
@@ -33,9 +114,9 @@ The next version, 0.2, will come with a `.deb` package for 64-bit PCs with Ubunt
 sudo apt install ./ggbrowser_*_amd64.deb
 ```
 
-This also starts the search service. `sudo systemctl disable --now ggbrowser` turns it off, also for later versions. `sudo apt remove ggbrowser` removes everything except your settings. It doesn't look for updates by itself yet.
+This also starts the search service. `sudo systemctl disable --now ggbrowser` turns it off, also for later versions. `sudo apt remove ggbrowser` removes everything except your settings.
 
-On Arch Linux and systems based on it, such as Omarchy, build the newest state as a package. This needs `git` and `base-devel`, and takes a few minutes:
+On Arch Linux and systems based on it, such as Omarchy (tried on a real one), build the newest state as a package. This needs `git` and `base-devel`, and takes a few minutes:
 
 ```sh
 git clone https://github.com/MitchTravis0/GGBrowser
@@ -43,13 +124,15 @@ cd GGBrowser/installer/linux/arch
 makepkg -si
 ```
 
-`sudo pacman -R ggbrowser-git` removes it.
+To update it later, run `git pull && makepkg -si` there. `sudo pacman -R ggbrowser-git` removes it.
 
 ## Updates
 
 The first start asks once whether to turn on automatic updates. Then GGBrowser asks GitHub once a day for the newest version, and tells you if there is one. Installing it takes one click and the permission that Windows asks for. If you say no, it never goes online by itself, and **Check for updates** in Ctrl+K looks when you want. You can change your mind there too.
 
-It sends nothing about you or your files, but as with any website, GitHub sees your internet address. The app only installs what is signed with the project's own key, and only newer versions. The search service never goes online.
+On Linux, it asks the same question, but only tells you about a new version and shows the command that installs it.
+
+It sends nothing about you or your files, but as with any website, GitHub sees your internet address. On Windows, the app only installs what is signed with the project's own key, and only newer versions. The search service never goes online.
 
 ## How search works
 
@@ -60,7 +143,7 @@ You can leave the service out. Then GGBrowser still browses, and searches inside
 ## Limits
 
 - Fast search covers built-in NTFS drives. Others, such as most USB sticks, are searched folder by folder.
-- On Linux, fast search covers built-in ext4 and Btrfs drives. What is in Btrfs snapshots is left out. It was only tried on a few systems.
+- On Linux, fast search covers built-in ext4 and Btrfs drives. What is in Btrfs snapshots is left out. It was only tried on a few systems, one of them a real desktop.
 - Not tested yet: network drives, OneDrive files that aren't on the PC, and PCs with several people signed in.
 
 ## Build it
