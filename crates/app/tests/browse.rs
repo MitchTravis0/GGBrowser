@@ -3987,3 +3987,126 @@ fn renaming_many() {
     user.press(Key::Enter, NONE);
     assert!(user.window.renaming().is_some() && root.join("IMG_1.jpg").exists());
 }
+
+/// Remembers what it was told.
+#[derive(Default)]
+struct KnownKeys(Mutex<(ggb_app::shortcut::State, Option<String>)>);
+
+impl ggb_app::shortcut::Shortcut for KnownKeys {
+    fn state(&self) -> ggb_app::shortcut::State {
+        self.0.lock().unwrap().0
+    }
+
+    fn set(&self, keys: Option<ggb_app::shortcut::Keys>) -> Result<(), String> {
+        let mut known = self.0.lock().unwrap();
+        if let Some(why) = known.1.take() {
+            return Err(why);
+        }
+        known.0 = ggb_app::shortcut::State { keys, is_waiting: keys.is_some() };
+        Ok(())
+    }
+
+    fn ensure(&self) {}
+}
+
+#[test]
+fn searching_from_anywhere() {
+    use ggb_app::shortcut::Keys;
+    let folder = Folder::new("anywhere");
+    let root = folder.0.clone();
+    make(&root);
+    let mut user = User::new(Some(root.clone()));
+    let (call, called) = std::sync::mpsc::channel();
+    user.window.take_calls(called);
+
+    // The folder stays in its tab, and the box has the keys at once.
+    user.press(Key::ArrowDown, NONE);
+    user.type_text("old");
+    call.send(()).unwrap();
+    user.frame(Vec::new());
+    assert_eq!((user.window.place(), user.window.tabs(), &user.window.text[..]), (None, (2, 1), ""));
+    user.type_text("new");
+    assert_eq!(user.window.text, "new");
+    // Once more, and from the first tab: it doesn't fill up with tabs.
+    call.send(()).unwrap();
+    call.send(()).unwrap();
+    user.frame(Vec::new());
+    assert_eq!((user.window.tabs(), &user.window.text[..]), ((2, 1), ""));
+    user.press(Key::Tab, CTRL);
+    assert_eq!(user.window.place(), Some(&*root));
+    // Something else has the keys.
+    for _ in 0..3 {
+        user.press(Key::Tab, NONE);
+    }
+    call.send(()).unwrap();
+    user.frame(Vec::new());
+    user.frame(Vec::new());
+    user.type_text("x");
+    assert_eq!((user.window.place(), user.window.tabs(), &user.window.text[..]), (None, (2, 1), "x"));
+
+    // Also when a button of the same tab has them.
+    user.press(Key::Tab, NONE);
+    user.type_text("y");
+    assert_eq!(user.window.text, "x");
+    call.send(()).unwrap();
+    user.frame(Vec::new());
+    user.type_text("z");
+    assert_eq!(user.window.text, "z");
+
+    // A question stays.
+    user.press(Key::Tab, CTRL);
+    assert_eq!(user.window.text, "old");
+    user.press(Key::Escape, NONE);
+    user.wait("the files", |window| window.shown().is_some_and(|answer| !answer.found.is_empty()));
+    user.press(Key::A, CTRL);
+    user.press(Key::F2, NONE);
+    assert!(user.window.renaming().is_some());
+    call.send(()).unwrap();
+    user.frame(Vec::new());
+    assert!(user.window.renaming().is_some() && user.window.place() == Some(&*root));
+    user.press(Key::Escape, NONE);
+
+    // Turning it on, with other keys.
+    if cfg!(not(windows)) {
+        let ctx = user.ctx.clone();
+        user.window.run(Do::Shortcut, &ctx);
+        user.settle();
+        assert!(user.see_text("ggbrowser").is_some());
+        user.press(Key::Escape, NONE);
+        assert!(user.window.shortcut().is_none());
+        return;
+    }
+    assert!(!user.window.can(Do::Shortcut));
+    let known = Arc::new(KnownKeys::default());
+    let options = Options {
+        folder: Some(root),
+        lists: Some(folder.0.join("a")),
+        shortcut: Some(known.clone()),
+        ..Options::default()
+    };
+    let ctx = egui::Context::default();
+    let window = Window::new(options, &ctx);
+    let mut user = User { window, ctx: ctx.clone(), start: Instant::now(), opened: Arc::default() };
+    user.settle();
+    user.window.run(Do::Shortcut, &ctx);
+    user.settle();
+    assert_eq!(user.window.shortcut().unwrap().keys, Keys::USUAL);
+    let both = Modifiers::CTRL | Modifiers::ALT;
+    user.press(Key::Period, both);
+    assert!(user.window.shortcut().unwrap().problem.is_some());
+    user.press(Key::F9, both);
+    let keys = Keys::read("Ctrl+Alt+F9");
+    assert_eq!((Some(user.window.shortcut().unwrap().keys), &user.window.shortcut().unwrap().problem), (keys, &None));
+    // The first time it doesn't work.
+    known.0.lock().unwrap().1 = Some("taken".into());
+    user.press(Key::Enter, NONE);
+    user.wait("the problem", |window| window.shortcut().is_some_and(|box_| box_.problem.as_deref() == Some("taken")));
+    user.click_text("Turn on");
+    user.finish("Press Ctrl+Alt+F9 in any program to search.");
+    assert!(user.window.shortcut().is_none() && known.0.lock().unwrap().0.keys == keys);
+    user.window.run(Do::Shortcut, &ctx);
+    user.settle();
+    user.click_text("Turn off");
+    user.finish("The shortcut is off.");
+    assert_eq!(known.0.lock().unwrap().0.keys, None);
+}

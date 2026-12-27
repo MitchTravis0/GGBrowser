@@ -56,9 +56,10 @@ pub enum Do {
     CheckUpdates,
     UpdatesOn,
     UpdatesOff,
+    Shortcut,
 }
 
-const ALL: [(Do, &str, &str); 51] = [
+const ALL: [(Do, &str, &str); 52] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenOutside, "Open with its usual program", ""),
     (Do::OpenWith, "Open with…", ""),
@@ -110,6 +111,7 @@ const ALL: [(Do, &str, &str); 51] = [
     (Do::CheckUpdates, "Check for updates", ""),
     (Do::UpdatesOn, "Turn on automatic update checks", ""),
     (Do::UpdatesOff, "Turn off automatic update checks", ""),
+    (Do::Shortcut, "Search from anywhere…", ""),
 ];
 
 /// The menu of a file, in groups.
@@ -206,6 +208,7 @@ impl Window {
             Do::CheckUpdates => self.can_check_updates(),
             Do::UpdatesOn => self.updates.is_some() && self.settings.updates() != Some(true),
             Do::UpdatesOff => self.updates.is_some() && self.settings.updates() != Some(false),
+            Do::Shortcut => self.can_have_shortcut(),
             Do::ForgetOpened => !self.settings.recent().is_empty(),
             Do::Home
             | Do::Refresh
@@ -329,6 +332,7 @@ impl Window {
             Do::CheckUpdates => self.check_updates(true, ctx),
             Do::UpdatesOn => self.update_by_itself(true, ctx),
             Do::UpdatesOff => self.update_by_itself(false, ctx),
+            Do::Shortcut => self.ask_for_shortcut(),
             Do::ForgetOpened => {
                 self.settings.edit(Edit::ForgetOpened);
                 self.hint = Some("Forgot the recently opened files.".into());

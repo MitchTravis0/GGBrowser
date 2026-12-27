@@ -37,6 +37,7 @@ pub mod search;
 pub mod selection;
 pub mod settings;
 pub mod setup;
+pub mod shortcut;
 pub mod space;
 mod text;
 mod theme;

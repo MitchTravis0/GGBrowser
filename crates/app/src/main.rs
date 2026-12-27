@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use eframe::egui;
 use ggb_app::search::Source;
+#[cfg(windows)]
+use ggb_app::shortcut;
 use ggb_app::{drives, folder, measure, process, setup, unfinished, updates, window};
 
 const HELP: &str = "ggb-app [--folder FOLDER] [--search TEXT]
@@ -23,13 +25,20 @@ For testing:
   --run ACTION         do this first, by its name in the list of actions; can be repeated
   --picture FILE.bmp   save what the window looks like, then close";
 
-/// Without it, everything but dragging to and from other programs works.
+/// Without it, everything works but dragging to and from other programs, and being called by the shortcut.
 #[cfg(windows)]
 fn connect(window: &mut window::Window, creation: &eframe::CreationContext) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(RawWindowHandle::Win32(handle)) = creation.window_handle().map(|handle| handle.as_raw())
-        && let Ok(system) =
-            ggb_app::drag::System::new(handle.hwnd.get() as *mut _, window.desk(), creation.egui_ctx.clone())
+    let Ok(RawWindowHandle::Win32(handle)) = creation.window_handle().map(|handle| handle.as_raw()) else { return };
+    let (send, called) = std::sync::mpsc::channel();
+    let ctx = creation.egui_ctx.clone();
+    shortcut::listen(handle.hwnd.get() as *mut _, move || {
+        let _ = send.send(());
+        ctx.request_repaint();
+    });
+    window.take_calls(called);
+    if let Ok(system) =
+        ggb_app::drag::System::new(handle.hwnd.get() as *mut _, window.desk(), creation.egui_ctx.clone())
     {
         window.connect(Box::new(system));
     }
@@ -43,6 +52,12 @@ fn icon() -> egui::IconData {
 fn main() -> ExitCode {
     let mut options = window::Options::default();
     let mut args = std::env::args().skip(1);
+    // The copy without a window, see `shortcut`.
+    #[cfg(windows)]
+    if let ("--wait", Some(keys)) = (std::env::args().nth(1).as_deref().unwrap_or_default(), std::env::args().nth(2)) {
+        let done = shortcut::Keys::read(&keys).ok_or("unknown keys".to_owned()).and_then(shortcut::wait);
+        return if done.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     while let Some(arg) = args.next() {
         if arg == "--try-setup" {
             let trial = Arc::new(setup::StandIn::new(drives::names(), Duration::from_secs(4)));
@@ -85,6 +100,15 @@ fn main() -> ExitCode {
         if options.updates.is_none() {
             options.updates = updates::Real::new().map(|real| Arc::new(real) as _);
         }
+        #[cfg(windows)]
+        {
+            options.shortcut = shortcut::System::new().ok().map(|system| Arc::new(system) as _);
+        }
+    }
+    // Shows as turned off then, because nobody has turned on one with this name.
+    #[cfg(windows)]
+    if let (Some(_), Ok(program)) = (&options.picture, std::env::current_exe()) {
+        options.shortcut = Some(Arc::new(shortcut::System::named("GGBrowser picture", program)));
     }
     process::no_disk_dialogs();
     #[cfg(windows)]

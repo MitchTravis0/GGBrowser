@@ -5,6 +5,12 @@
 ; Trial makes a setup for tests that needs no administrator and never touches the service.
 
 #define Service "SYSTEM\CurrentControlSet\Services\ggbrowser"
+; The hidden window of the app that waits for the shortcut to search from anywhere.
+#ifdef Trial
+  #define Waiting "GGBrowserTrial shortcut"
+#else
+  #define Waiting "GGBrowser shortcut"
+#endif
 
 [Setup]
 #ifdef Trial
@@ -57,6 +63,12 @@ Source: "{#Out}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#SetupSetting("AppName")}"; Filename: "{app}\GGBrowser.exe"
 Name: "{autodesktop}\{#SetupSetting("AppName")}"; Filename: "{app}\GGBrowser.exe"; Tasks: desktop
 
+#ifndef Trial
+[Registry]
+; Only takes it away again: the app adds it when someone turns the shortcut on.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "GGBrowser"; Flags: dontcreatekey uninsdeletevalue
+#endif
+
 [Run]
 Filename: "{app}\GGBrowser.exe"; Description: "Open GGBrowser"; Flags: postinstall nowait skipifsilent
 ; After an update from the app, which has just been closed for it. Not as administrator.
@@ -79,6 +91,30 @@ end;
 function IsFirstTime: Boolean;
 begin
   Result := not HadApp and not HasService;
+end;
+
+{ The program can't be replaced while it waits for the shortcut. The app starts it again. }
+procedure StopWaiting;
+var
+  Tries: Integer;
+begin
+  Tries := 0;
+  while (FindWindowByWindowName('{#Waiting}') <> 0) and (Tries < 50) do
+  begin
+    if Tries = 0 then
+      PostMessage(FindWindowByWindowName('{#Waiting}'), 16, 0, 0);  { WM_CLOSE }
+    Sleep(100);
+    Tries := Tries + 1;
+  end;
+  { The window goes a moment before the program does. }
+  if Tries > 0 then
+    Sleep(300);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopWaiting;
+  Result := '';
 end;
 
 function IsUpdateFromApp: Boolean;
@@ -117,6 +153,8 @@ end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
+  if Step = usUninstall then
+    StopWaiting;
   { Takes its lists of files away too. }
   if (Step = usUninstall) and HasService and not RunService('remove') then
     SuppressibleMsgBox('The search service could not be removed completely. ' +

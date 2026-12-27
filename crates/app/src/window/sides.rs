@@ -221,6 +221,12 @@ impl Window {
         }
     }
 
+    /// A tab that shows Home.
+    pub(super) fn home_tab(&self) -> Option<usize> {
+        let is_home = |tab: &Tab| tab.active.spot.wanted.place.is_none();
+        (0..self.tabs.len()).find(|at| *at != self.tab && is_home(&self.tabs[*at]))
+    }
+
     pub(super) fn close_tab(&mut self, at: usize) {
         if self.tabs.len() < 2 {
             return;

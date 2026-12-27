@@ -41,6 +41,7 @@ use crate::search::{Answer, Filter, Found, Row, Searcher, Source, Wanted};
 use crate::selection::Selection;
 use crate::settings::{Edit, Look, Settings};
 use crate::setup::{Installer, Setup, StandIn};
+use crate::shortcut::Shortcut;
 use crate::theme::{self, palette};
 use crate::trash::Chosen;
 use crate::unfinished::{self, Left, What};
@@ -52,6 +53,7 @@ mod carry;
 mod commands;
 mod filters;
 mod look;
+mod shortcut;
 mod sides;
 mod space;
 mod tiles;
@@ -113,6 +115,8 @@ pub struct Options {
     pub trial: Option<Arc<StandIn>>,
     /// How to get new versions. Without one, the window never asks about them.
     pub updates: Option<Arc<dyn Updater>>,
+    /// The keys that work in every program. Without it, they aren't offered on Windows.
+    pub shortcut: Option<Arc<dyn Shortcut>>,
     /// Names of actions to do first, for pictures.
     pub run: Vec<String>,
     pub measure: Option<Kind>,
@@ -233,6 +237,7 @@ pub struct Window {
     extracting: Option<extracting::Question>,
     packing: Option<packing::Question>,
     renaming: Option<renaming::Question>,
+    anywhere: shortcut::Anywhere,
     /// What came of the first part of the same action, which went to the trash.
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
@@ -357,6 +362,7 @@ impl Window {
             extracting: None,
             packing: None,
             renaming: None,
+            anywhere: shortcut::Anywhere::new(options.shortcut),
             seek_all: HashSet::new(),
             first_part: None,
             closing: Closing::No,
@@ -1057,6 +1063,7 @@ impl Window {
             || self.packing.is_some()
             || self.renaming.is_some()
             || self.finder.is_some()
+            || self.anywhere.is_asking()
     }
 
     /// The question that is open.
@@ -2381,6 +2388,7 @@ impl Window {
         self.browser.set_in_front(in_front);
         self.with_other(|window| window.browser.set_in_front(in_front));
         self.drives.set_in_front(in_front);
+        self.take_call(ui.ctx());
         self.follow_updates(ui.ctx());
         self.follow_setup();
         let colors = palette(ui);
@@ -2435,6 +2443,7 @@ impl Window {
         self.ask_about_archives(&ctx);
         self.ask_to_pack(&ctx);
         self.ask_for_names(&ctx);
+        self.follow_shortcut(&ctx);
         self.carry_on(ui);
         if self.pending.is_some() {
             ctx.request_repaint();
