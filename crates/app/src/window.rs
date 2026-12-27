@@ -21,6 +21,7 @@ use ggb_core::{By, Order, fold_char};
 use crate::actions::{Problem, TRASH};
 use crate::archive;
 use crate::clipboard::{self, Clipboard, Content, Files};
+use crate::desktop::{self, Desktop};
 use crate::destroy;
 use crate::drag::{Desk, Outside};
 use crate::drives::{Drive, Drives};
@@ -94,6 +95,8 @@ pub struct Options {
     pub search: String,
     /// The usual program if there is none.
     pub opener: Option<Opener>,
+    /// For properties, terminals and other programs. That of the system if there is none.
+    pub desktop: Option<Arc<dyn Desktop>>,
     /// To choose a folder. That of the system if there is none.
     pub picker: Option<Picker>,
     /// Where to note unfinished actions. The user's own folder if there is none.
@@ -230,6 +233,7 @@ pub struct Window {
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
     opener: Opener,
+    desktop: Arc<dyn Desktop>,
     picker: Picker,
     /// What to show, and instead of what, once a file is open or not.
     opened: (Sender<Opened>, Receiver<Opened>),
@@ -352,6 +356,7 @@ impl Window {
             closing: Closing::No,
             going: None,
             opener: options.opener.unwrap_or_else(|| Arc::new(open::open)),
+            desktop: options.desktop.unwrap_or_else(|| Arc::new(desktop::System)),
             picker: options.picker.unwrap_or_else(|| Arc::new(picker::pick)),
             opened: channel(),
             measure: options.measure.map(Measure::new),
@@ -592,6 +597,89 @@ impl Window {
             // Fails if the window was closed meanwhile.
             let _ = done.send(Opened { before, after, file: (is_open && !is_copy).then_some(file) });
             ctx.request_repaint();
+        });
+    }
+
+    /// Lets another program do something with files, on its own thread for the same reason. That says whether the file
+    /// is open now.
+    fn ask_desktop(
+        &mut self,
+        (before, failed): (String, String),
+        ctx: &egui::Context,
+        work: impl FnOnce(&dyn Desktop, Owner) -> io::Result<Option<PathBuf>> + Send + 'static,
+    ) {
+        self.hint = Some(before.clone()).filter(|text| !text.is_empty());
+        let (desktop, done, ctx, owner) =
+            (self.desktop.clone(), self.opened.0.clone(), ctx.clone(), Owner::this_window());
+        std::thread::spawn(move || {
+            let (file, after) = match work(&*desktop, owner) {
+                Ok(file) => (file, None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (None, Some(format!("{failed}: it doesn't exist any more")))
+                }
+                Err(error) => (None, Some(format!("{failed}: {error}"))),
+            };
+            let _ = done.send(Opened { before, after, file });
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_with(&mut self, file: PathBuf, ctx: &egui::Context) {
+        let name = name_of(&file);
+        let texts = (format!("Choose a program for {name}…"), format!("Can't open {name}"));
+        self.ask_desktop(texts, ctx, move |desktop, owner| Ok(desktop.open_with(&file, owner)?.then_some(file)));
+    }
+
+    /// Of what is selected, or else of the open folder.
+    fn show_properties(&mut self, ctx: &egui::Context) {
+        let mut paths = self.all_selected();
+        if paths.is_empty() {
+            paths.extend(self.place.clone());
+        }
+        let texts = (String::new(), "Can't show the properties".into());
+        self.ask_desktop(texts, ctx, move |desktop, owner| desktop.properties(&paths, owner).map(|()| None));
+    }
+
+    /// Where a terminal would start: in the selected folder, in that of the selected file, or in the open one.
+    fn terminal_place(&self) -> Option<PathBuf> {
+        let selected = self.shown().zip(self.selection.one()).map(|(answer, row)| {
+            let path = answer.found.path(row);
+            if answer.found.row(row).is_dir { Some(path) } else { path.parent().map(Path::to_owned) }
+        });
+        selected.unwrap_or_else(|| self.place.clone())
+    }
+
+    fn open_terminal(&mut self, ctx: &egui::Context) {
+        let Some(place) = self.terminal_place() else { return };
+        let texts = ("Opening a terminal…".into(), "Can't open a terminal".into());
+        self.ask_desktop(texts, ctx, move |desktop, _| desktop.terminal(&place).map(|()| None));
+    }
+
+    /// The paths of what is selected, or else of the open folder, as text.
+    fn copy_paths(&mut self, ctx: &egui::Context) {
+        let mut paths = self.all_selected();
+        if paths.is_empty() {
+            paths.extend(self.place.clone());
+        }
+        let Some(texts) = paths.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>() else {
+            self.hint = Some("This name has characters that can't be copied as text.".into());
+            return;
+        };
+        let text = texts.join("\n");
+        if let Some(clipboard) = &self.clipboard {
+            if let Err(error) = clipboard.write(&text, None) {
+                self.hint = Some(format!("The clipboard can't be used right now: {error}"));
+                return;
+            }
+        } else {
+            ctx.copy_text(text);
+        }
+        // Pasting means this text now, not files from before.
+        self.to_copy = None;
+        self.moving = None;
+        self.hint = Some(match &paths[..] {
+            [one] => format!("Copied the path of “{}”.", short_name(one)),
+            more => format!("Copied {} paths.", text::count(more.len() as u64)),
         });
     }
 
@@ -1910,7 +1998,7 @@ impl Window {
                 let now = folder::seconds(std::time::SystemTime::now());
                 self.settings.edit(Edit::Opened(file, now));
             }
-            if self.hint.as_ref() == Some(&before) {
+            if self.hint.as_deref().unwrap_or_default() == before {
                 self.hint = after;
             }
         }
@@ -2092,7 +2180,8 @@ impl Window {
                 self.target(ui, ui.clip_rect(), place);
             }
             let beside = ui.interact(ui.clip_rect(), ui.scope_id().with("beside"), Sense::CLICK);
-            is_beside = beside.clicked() && !several;
+            // The menu there is about the open folder.
+            is_beside = beside.clicked() && !several || beside.secondary_clicked();
             if !self.is_quiet {
                 beside.context_menu(|ui| pending = self.menu(ui, false));
             }

@@ -7,10 +7,12 @@ use crate::setup::Job;
 pub enum Do {
     Open,
     OpenOutside,
+    OpenWith,
     OpenInTab,
     ShowInFolder,
     Cut,
     Copy,
+    CopyPath,
     Paste,
     CopyAcross,
     MoveAcross,
@@ -23,6 +25,8 @@ pub enum Do {
     Delete,
     DeleteForGood,
     PinThis,
+    Terminal,
+    Properties,
     Undo,
     Back,
     Forward,
@@ -54,13 +58,15 @@ pub enum Do {
     UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 47] = [
+const ALL: [(Do, &str, &str); 51] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenOutside, "Open with its usual program", ""),
+    (Do::OpenWith, "Open with…", ""),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
     (Do::Cut, "Cut", "Ctrl+X"),
     (Do::Copy, "Copy", "Ctrl+C"),
+    (Do::CopyPath, "Copy path", "Ctrl+Shift+C"),
     (Do::Paste, "Paste", "Ctrl+V"),
     (Do::CopyAcross, "Copy to the other side", ""),
     (Do::MoveAcross, "Move to the other side", ""),
@@ -73,6 +79,8 @@ const ALL: [(Do, &str, &str); 47] = [
     (Do::Delete, "Delete", "Del"),
     (Do::DeleteForGood, "Delete permanently…", "Shift+Del"),
     (Do::PinThis, "Pin to the side bar", ""),
+    (Do::Terminal, "Open a terminal here", ""),
+    (Do::Properties, "Properties", "Alt+Enter"),
     (Do::Undo, "Undo", "Ctrl+Z"),
     (Do::Back, "Go back", "Alt+Left"),
     (Do::Forward, "Go forward", "Alt+Right"),
@@ -105,21 +113,28 @@ const ALL: [(Do, &str, &str); 47] = [
 ];
 
 /// The menu of a file, in groups.
-const MENU: [&[Do]; 6] = [
-    &[Do::Open, Do::OpenOutside, Do::OpenInTab, Do::ShowInFolder],
+const MENU: [&[Do]; 7] = [
+    &[Do::Open, Do::OpenOutside, Do::OpenWith, Do::OpenInTab, Do::ShowInFolder],
     &[Do::Extract, Do::ExtractTo, Do::Compress],
-    &[Do::Cut, Do::Copy, Do::Paste],
+    &[Do::Cut, Do::Copy, Do::CopyPath, Do::Paste],
     &[Do::CopyAcross, Do::MoveAcross],
     &[Do::Rename, Do::Delete, Do::DeleteForGood],
-    &[Do::PinThis],
+    &[Do::PinThis, Do::Terminal],
+    &[Do::Properties],
 ];
 
 /// That of the space next to the files.
-const EMPTY_MENU: [&[Do]; 3] =
-    [&[Do::NewFolder, Do::Paste, Do::ExtractAll], &[Do::SelectAll, Do::Refresh], &[Do::Space, Do::Pin]];
+const EMPTY_MENU: [&[Do]; 4] = [
+    &[Do::NewFolder, Do::Paste, Do::ExtractAll],
+    &[Do::SelectAll, Do::Refresh],
+    &[Do::Space, Do::Pin, Do::CopyPath, Do::Terminal],
+    &[Do::Properties],
+];
 
 /// Those that work everywhere, with their keys.
-const KEYS: [(Modifiers, Key, Do); 11] = [
+const KEYS: [(Modifiers, Key, Do); 13] = [
+    (Modifiers::ALT, Key::Enter, Do::Properties),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Do::CopyPath),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N, Do::NewFolder),
     (Modifiers::COMMAND, Key::T, Do::NewTab),
     (Modifiers::COMMAND, Key::W, Do::CloseTab),
@@ -154,6 +169,10 @@ impl Window {
         match action {
             Do::Open => self.selection.one().is_some(),
             Do::OpenOutside => one() == Some(false) && !is_top && !is_inside && self.has_archives(),
+            Do::OpenWith => one() == Some(false) && !is_inside,
+            Do::CopyPath => !self.selection.is_empty() || self.place.is_some(),
+            Do::Terminal => !is_inside && self.selection.len() <= 1 && self.terminal_place().is_some(),
+            Do::Properties => !is_inside && (!self.selection.is_empty() || self.place.is_some()),
             Do::OpenInTab => one() == Some(true),
             Do::PinThis => one() == Some(true) && !is_inside,
             Do::ShowInFolder => {
@@ -205,7 +224,16 @@ impl Window {
     pub fn run(&mut self, action: Do, ctx: &egui::Context) {
         // The keys do nothing if it can't, which needs a reason here.
         let why = match action {
-            Do::NewFolder | Do::Compress | Do::Extract | Do::MoveAcross | Do::Pin | Do::PinThis | Do::Space
+            Do::OpenWith
+            | Do::Terminal
+            | Do::Properties
+            | Do::NewFolder
+            | Do::Compress
+            | Do::Extract
+            | Do::MoveAcross
+            | Do::Pin
+            | Do::PinThis
+            | Do::Space
                 if self.may_be_inside() =>
             {
                 Some("This doesn't work in an archive. Extract it first.")
@@ -229,6 +257,14 @@ impl Window {
                     self.open_file(path, ctx);
                 }
             }
+            Do::OpenWith => {
+                if let Some(path) = self.selected() {
+                    self.open_with(path, ctx);
+                }
+            }
+            Do::CopyPath => self.copy_paths(ctx),
+            Do::Terminal => self.open_terminal(ctx),
+            Do::Properties => self.show_properties(ctx),
             Do::OpenInTab => self.new_tab(self.selected()),
             Do::ShowInFolder => self.show_in_folder(),
             Do::Cut => self.remember(true, ctx),
@@ -556,7 +592,11 @@ mod tests {
         }
         for (modifiers, key, action) in KEYS {
             let shift = if modifiers.shift { "Shift+" } else { "" };
-            let text = if modifiers.is_none() { key.name().into() } else { format!("Ctrl+{shift}{}", key.name()) };
+            let text = match modifiers {
+                Modifiers::NONE => key.name().into(),
+                Modifiers::ALT => format!("Alt+{}", key.name()),
+                _ => format!("Ctrl+{shift}{}", key.name()),
+            };
             assert_eq!(about(action).1, text);
         }
     }

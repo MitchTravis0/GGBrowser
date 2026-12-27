@@ -15,6 +15,7 @@ use std::{env, fs, io};
 use eframe::egui::accesskit::{Live, Role};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use ggb_app::clipboard::{Clipboard, Content, Files};
+use ggb_app::desktop::Desktop;
 use ggb_app::drag::{Back, Dropped, Ended, Outside, Over};
 use ggb_app::folder::Browser;
 use ggb_app::open::Owner;
@@ -3753,4 +3754,143 @@ fn looking_into_locked_archives() {
     user.press(Key::Enter, NONE);
     user.finish("Extracted “locked” to “right”.");
     assert_eq!(fs::read_to_string(right.join("locked/sub/two.txt")).unwrap(), "sub/two.txt");
+}
+
+/// Writes down what it was asked, and does nothing.
+#[derive(Default)]
+struct Pretend(Mutex<Vec<(&'static str, Vec<PathBuf>)>>);
+
+impl Pretend {
+    fn note(&self, what: &'static str, paths: &[PathBuf]) -> io::Result<()> {
+        self.0.lock().unwrap().push((what, paths.to_vec()));
+        if paths[0].ends_with("broken.txt") { Err(io::Error::other("out of order")) } else { Ok(()) }
+    }
+}
+
+impl Desktop for Pretend {
+    fn open_with(&self, file: &Path, _: Owner) -> io::Result<bool> {
+        self.note("open with", &[file.to_owned()]).map(|()| !file.ends_with("no.txt"))
+    }
+    fn properties(&self, paths: &[PathBuf], _: Owner) -> io::Result<()> {
+        self.note("properties", paths)
+    }
+    fn terminal(&self, folder: &Path) -> io::Result<()> {
+        self.note("terminal", &[folder.to_owned()])
+    }
+}
+
+#[test]
+fn everyday_actions() {
+    let folder = Folder::new("everyday");
+    let root = folder.0.clone();
+    fs::create_dir(root.join("sub; $x")).unwrap();
+    for name in ["broken.txt", "no.txt", "one.txt"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    fs::write(root.join("open.zip"), small_zip(None)).unwrap();
+    let (desktop, clipboard) = (Arc::new(Pretend::default()), Rc::new(Shared::default()));
+    let mut user = User::new(None);
+    let options = Options {
+        source: Some(Source::Service(r"\\.\pipe\ggbrowser-not-there".into())),
+        folder: Some(root.clone()),
+        lists: Some(root.join("lists")),
+        clipboard: Some(clipboard.clone()),
+        desktop: Some(desktop.clone()),
+        ..Options::default()
+    };
+    user.window = Window::new(options, &user.ctx);
+    user.wait("the list", |window| window.shown().is_some());
+    let ctx = user.ctx.clone();
+    let asked = |user: &mut User| {
+        user.wait("the other program", |_| !desktop.0.lock().unwrap().is_empty());
+        user.wait("the end of that", |window| {
+            !["Choose", "Opening"].iter().any(|start| window.status().starts_with(start))
+        });
+        std::mem::take(&mut *desktop.0.lock().unwrap())
+    };
+    let is_text = |text: String| {
+        let content = clipboard.read().unwrap();
+        assert_eq!((content.text, content.files), (Some(text), None));
+    };
+    let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+
+    // With nothing selected they are about the open folder.
+    assert!(!user.window.can(Do::OpenWith));
+    user.press(Key::Enter, ALT);
+    assert_eq!(asked(&mut user), [("properties", vec![root.clone()])]);
+    user.window.run(Do::Terminal, &ctx);
+    assert_eq!(asked(&mut user), [("terminal", vec![root.clone()])]);
+    user.press(Key::C, CTRL | SHIFT);
+    is_text(text(root.clone()));
+
+    // A folder, which must not open by that key.
+    user.click_text("sub; $x");
+    user.press(Key::Enter, ALT);
+    assert_eq!(asked(&mut user), [("properties", vec![root.join("sub; $x")])]);
+    assert_eq!(user.window.place(), Some(&*root));
+    user.window.run(Do::Terminal, &ctx);
+    assert_eq!(asked(&mut user), [("terminal", vec![root.join("sub; $x")])]);
+    assert!(!user.window.can(Do::OpenWith));
+
+    // A file. The terminal starts next to it.
+    user.click_text("one.txt");
+    user.window.run(Do::Terminal, &ctx);
+    assert_eq!(asked(&mut user), [("terminal", vec![root.clone()])]);
+    user.window.run(Do::OpenWith, &ctx);
+    assert_eq!(asked(&mut user), [("open with", vec![root.join("one.txt")])]);
+    user.press(Key::C, CTRL | SHIFT);
+    is_text(text(root.join("one.txt")));
+    assert_eq!(user.window.status(), "Copied the path of “one.txt”.");
+
+    // Files that were copied before are forgotten, or pasting the text would copy them.
+    user.frame(vec![Event::Copy]);
+    assert!(clipboard.read().unwrap().files.is_some());
+    user.press(Key::C, CTRL | SHIFT);
+    user.window.run(Do::Paste, &ctx);
+    assert_eq!(user.window.status(), "There are no files to paste.");
+
+    // Changing one's mind says nothing, and an error is shown.
+    user.click_text("no.txt");
+    user.window.run(Do::OpenWith, &ctx);
+    asked(&mut user);
+    assert!(!user.window.status().contains("no.txt"), "{}", user.window.status());
+    user.click_text("broken.txt");
+    user.window.run(Do::OpenWith, &ctx);
+    asked(&mut user);
+    assert_eq!(user.window.status(), "Can't open broken.txt: out of order");
+    user.press(Key::Enter, ALT);
+    asked(&mut user);
+    assert_eq!(user.window.status(), "Can't show the properties: out of order");
+
+    // The menu next to the files is about the open folder, whatever was selected before.
+    let beside = pos2(user.find_text("one.txt").x, 640.0);
+    user.mouse(beside, PointerButton::Secondary);
+    user.frame(Vec::new());
+    assert_eq!(user.selected(), None);
+    user.click_text("Properties");
+    assert_eq!(asked(&mut user), [("properties", vec![root.clone()])]);
+
+    // Several.
+    user.press(Key::A, CTRL);
+    assert!(!user.window.can(Do::OpenWith) && !user.window.can(Do::Terminal));
+    let all: Vec<_> = user.names().iter().map(|name| root.join(name)).collect();
+    user.press(Key::Enter, ALT);
+    assert_eq!(asked(&mut user), [("properties", all.clone())]);
+    user.press(Key::C, CTRL | SHIFT);
+    is_text(all.into_iter().map(text).collect::<Vec<_>>().join("\n"));
+
+    // In an archive only the path makes sense.
+    let archive = root.join("open.zip");
+    user.click_text("open.zip");
+    user.press(Key::Enter, NONE);
+    user.wait("its content", |window| window.place() == Some(&archive) && window.shown().is_some());
+    user.click_text("one.txt");
+    for action in [Do::OpenWith, Do::Terminal, Do::Properties] {
+        assert!(!user.window.can(action), "{action:?}");
+        user.window.run(action, &ctx);
+        assert_eq!(user.window.status(), "This doesn't work in an archive. Extract it first.");
+    }
+    user.press(Key::C, CTRL | SHIFT);
+    is_text(text(archive.join("one.txt")));
+    assert!(desktop.0.lock().unwrap().is_empty());
 }

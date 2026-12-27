@@ -75,7 +75,7 @@ pub fn open(file: &Path, owner: Owner) -> io::Result<bool> {
 
 /// Refuses names that Windows would change into another one. A file `setup.exe` could be next to `setup.exe `.
 #[cfg(windows)]
-fn check(file: &Path) -> io::Result<()> {
+pub(crate) fn check(file: &Path) -> io::Result<()> {
     if std::path::absolute(file)?.as_os_str() != file.as_os_str() {
         return Err(io::Error::other("Windows can't open files with such a name"));
     }

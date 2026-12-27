@@ -8,6 +8,7 @@ pub mod copy;
 mod copy_linux;
 #[cfg(windows)]
 mod copy_windows;
+pub mod desktop;
 pub mod destroy;
 pub mod drag;
 pub mod drives;
@@ -18,10 +19,13 @@ pub mod inside;
 pub mod jobs;
 pub mod measure;
 pub mod open;
+
 pub mod pack;
 pub mod packing;
 pub mod picker;
 mod pictures;
+#[cfg(not(windows))]
+mod portal;
 pub mod process;
 pub mod question;
 pub mod rename;

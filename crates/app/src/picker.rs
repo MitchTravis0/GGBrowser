@@ -99,74 +99,25 @@ pub fn pick(start: &Path, owner: Owner) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Asks the desktop, by way of its "portal".
+/// Asks the desktop.
 #[cfg(not(windows))]
 pub fn pick(start: &Path, _: Owner) -> io::Result<Option<PathBuf>> {
-    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::zvariant::Value;
 
-    let missing = |error: zbus::Error| io::Error::other(format!("this desktop has no window for that ({error})"));
-    let bus = Connection::session().map_err(missing)?;
-    let token = format!("ggbrowser{}", std::process::id());
-    let sender = bus.unique_name().map(|name| name.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
-    const PORTAL: &str = "org.freedesktop.portal.Desktop";
-    // Listens before it asks, or a fast answer is lost.
-    let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-    let request = Proxy::new(&bus, PORTAL, path, "org.freedesktop.portal.Request").map_err(missing)?;
-    let mut answers = request.receive_signal("Response").map_err(missing)?;
-    let chooser = Proxy::new(&bus, PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")
-        .map_err(missing)?;
     let mut folder = start.as_os_str().as_bytes().to_vec();
     folder.push(0);
-    let options: HashMap<&str, Value> = HashMap::from([
-        ("handle_token", Value::from(&token[..])),
-        ("directory", Value::from(true)),
-        ("accept_label", Value::from("Choose this folder")),
-        ("current_folder", Value::from(folder)),
-    ]);
-    let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Choose a folder", options)).map_err(missing)?;
-    let Some(answer) = answers.next() else { return Ok(None) };
-    let body = answer.body();
-    let (code, mut results): (u32, HashMap<String, OwnedValue>) = body.deserialize().map_err(missing)?;
+    let (code, mut results) = crate::portal::ask("FileChooser", |portal, mut options| {
+        options.insert("directory", Value::from(true));
+        options.insert("accept_label", Value::from("Choose this folder"));
+        options.insert("current_folder", Value::from(folder));
+        portal.call_method("OpenFile", &("", "Choose a folder", options)).map(|_| ())
+    })?;
     if code != 0 {
         return Ok(None);
     }
     let addresses: Vec<String> = results.remove("uris").and_then(|uris| uris.try_into().ok()).unwrap_or_default();
-    let folder = addresses.first().and_then(|address| from_address(address));
+    let folder = addresses.first().and_then(|address| crate::portal::from_address(address));
     folder.map(Some).ok_or_else(|| io::Error::other("this place isn't a folder on a drive"))
-}
-
-/// The path of `file:///a%20b`.
-#[cfg(not(windows))]
-fn from_address(address: &str) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-
-    let mut rest = address.strip_prefix("file://")?.bytes();
-    let mut path = Vec::new();
-    while let Some(byte) = rest.next() {
-        path.push(match byte {
-            b'%' => {
-                let digit = |byte: u8| (byte as char).to_digit(16);
-                (digit(rest.next()?)? * 16 + digit(rest.next()?)?) as u8
-            }
-            byte => byte,
-        });
-    }
-    path.starts_with(b"/").then(|| std::ffi::OsString::from_vec(path).into())
-}
-
-#[cfg(all(test, not(windows)))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn addresses() {
-        assert_eq!(from_address("file:///a%20b/%C3%A4"), Some("/a b/ä".into()));
-        for bad in ["file://host/a", "http://a/b", "file:///a%2", "file:///a%zz"] {
-            assert_eq!(from_address(bad), None, "{bad}");
-        }
-    }
 }
