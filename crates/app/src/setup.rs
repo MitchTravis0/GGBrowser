@@ -182,7 +182,7 @@ impl Installer for Real {
     fn progress(&self) -> io::Result<Vec<Progress>> {
         let start = Instant::now();
         loop {
-            match drives_of(ggb_service::host::PIPE) {
+            match drives_of(ggb_service::PIPE) {
                 // It can be busy for a moment, or start again.
                 Err(_) if start.elapsed() < Duration::from_secs(5) => std::thread::sleep(LOOK),
                 result => return result,
@@ -196,7 +196,6 @@ impl Installer for Real {
 }
 
 /// How far the service at this pipe is.
-#[cfg(windows)]
 pub fn drives_of(pipe: &str) -> io::Result<Vec<Progress>> {
     use ggb_service::client::Client;
     use ggb_service::protocol::{DriveState, Reply, Request};

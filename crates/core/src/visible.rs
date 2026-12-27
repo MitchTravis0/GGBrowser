@@ -6,11 +6,22 @@ use crate::index::{HIDDEN, Index, NO_PARENT};
 /// change to the index: something moved into a closed folder keeps its ID, so an old one still shows it.
 pub struct Visible {
     bits: Vec<u64>,
+    /// May be seen, but are never found.
+    unlisted: Vec<u32>,
 }
 
 impl Visible {
     pub fn contains(&self, id: u32) -> bool {
         self.bits.get(id as usize / 64).is_some_and(|bits| bits >> (id % 64) & 1 != 0)
+    }
+
+    /// Keeps an entry for paths, but out of what a search finds.
+    pub fn unlist(&mut self, id: u32) {
+        self.unlisted.push(id);
+    }
+
+    pub(crate) fn is_listed(&self, id: u32) -> bool {
+        !self.unlisted.contains(&id)
     }
 
     pub fn count(&self) -> usize {
@@ -45,6 +56,6 @@ impl Index {
             let shown = open && self.flags[id] & HIDDEN == 0;
             bits[id / 64] |= u64::from(shown) << (id % 64);
         }
-        Visible { bits }
+        Visible { bits, unlisted: Vec::new() }
     }
 }

@@ -58,7 +58,10 @@ fn main() -> ExitCode {
         let value = args.next();
         match (arg.as_str(), value) {
             ("--index", Some(value)) => options.source = Some(Source::File(value.into())),
-            ("--pipe", Some(value)) => options.source = Some(Source::Service(format!(r"\\.\pipe\{value}"))),
+            ("--pipe", Some(value)) => {
+                let pipe = if cfg!(windows) { format!(r"\\.\pipe\{value}") } else { value };
+                options.source = Some(Source::Service(pipe));
+            }
             ("--folder", Some(value)) => options.folder = folder::typed(&value),
             ("--search", Some(value)) => options.search = value,
             ("--measure", Some(value)) if value == "start" => options.measure = Some(measure::Kind::Start),

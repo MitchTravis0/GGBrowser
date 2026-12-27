@@ -17,6 +17,10 @@ own-service = []
 name = "service"
 required-features = ["own-service"]
 
+[[test]]
+name = "linux_service"
+required-features = ["own-service"]
+
 [dependencies]
 # Without "links". The only web page is opened by `open::web`.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }

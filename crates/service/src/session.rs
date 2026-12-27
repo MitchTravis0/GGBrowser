@@ -13,6 +13,8 @@ use crate::drive::{Drive, Rules};
 use crate::protocol::{DriveState, FULL_REPLY, Item, MOST_RESULTS, Reply, Results};
 use crate::rules::Key;
 
+const SEPARATOR: u8 = std::path::MAIN_SEPARATOR as u8;
+
 /// Keep things ready for this long after a search.
 const RECENT: Duration = Duration::from_secs(60);
 
@@ -50,7 +52,7 @@ impl Session {
     /// Prepares the next search after a change, so that typing stays fast.
     pub fn refresh(&self, at: usize, drive: &Drive) {
         if self.last_search.lock().expect("setting a time can't fail").elapsed() < RECENT
-            && let Some(contents) = drive.contents.get()
+            && let Some(contents) = drive.contents()
             // While it is searching, the drive must not wait for it.
             && let Ok(mut view) = self.views[at].try_lock()
         {
@@ -71,7 +73,10 @@ impl Session {
         let mut reply = Results::default();
         let mut found = Vec::new();
         for (at, drive) in drives.iter().enumerate() {
-            let Some(contents) = drive.contents.get() else {
+            if !drive.is_reachable(&self.user) {
+                continue;
+            }
+            let Some(contents) = drive.contents() else {
                 reply.missing_drives += 1;
                 continue;
             };
@@ -88,7 +93,7 @@ impl Session {
             let mut size = 0;
             for id in results.ids {
                 let item = Item {
-                    path: index.path(id, b'\\'),
+                    path: index.path(id, SEPARATOR),
                     size: index.size(id),
                     modified: index.modified(id),
                     is_dir: index.is_dir(id),
@@ -136,14 +141,16 @@ impl View {
         self.versions = versions;
         self.visible.get_or_insert_with(|| {
             let live = contents.live();
-            live.index().visible(|id| {
+            let mut visible = live.index().visible(|id| {
                 let folder = live.file(id);
                 // Anything unknown counts as closed.
                 let Some(number) = contents.permissions(folder) else { return false };
                 let key = Key::new(folder, number);
                 let Some(rule) = rules.known.get(&key) else { return false };
                 *answers.entry(key).or_insert_with(|| user.can_list(rule).unwrap_or(false))
-            })
+            });
+            contents.unlisted().for_each(|id| visible.unlist(id));
+            visible
         })
     }
 }

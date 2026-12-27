@@ -114,27 +114,6 @@ impl Slow {
     }
 }
 
-/// Where there is no service at all.
-#[cfg(not(windows))]
-pub(super) fn run(shared: &Shared) {
-    let mut slow = Slow::default();
-    let mut wanted = Wanted::default();
-    shared.missing(true);
-    loop {
-        let pause = match &wanted.place {
-            Some(place) if wanted.is_search() => Some(slow.step(&wanted, place, shared)),
-            _ => {
-                slow.stop();
-                shared.notice(Some(NOT_RUNNING.into()));
-                None
-            }
-        };
-        if let Some(new) = shared.next(pause, slow.running.is_none()) {
-            wanted = new;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

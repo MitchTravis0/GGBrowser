@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-/// Connections at the same time from one Windows session, which is one signed-in person. An app needs one or two.
+/// Connections at the same time from one person: a session on Windows, an account on Linux. An app needs one or two.
 pub const MOST_PER_SESSION: usize = 16;
 /// Connections at the same time from everyone, in case there are very many sessions.
 const MOST: usize = 256;

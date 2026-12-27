@@ -15,10 +15,7 @@ use windows_sys::Win32::System::Services::*;
 
 use crate::access::{check, managing_drives, private_folder, wide};
 use crate::setup::{self, NAME};
-use crate::{Service, Settings};
-
-/// The pipe that the app asks.
-pub const PIPE: &str = r"\\.\pipe\ggbrowser";
+use crate::{PIPE, Service, Settings};
 
 const FIXED: u32 = 3;
 /// A longer log than this is replaced at the next start.

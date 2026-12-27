@@ -6,10 +6,19 @@
 
 #[cfg(windows)]
 mod device;
+#[cfg(target_os = "linux")]
+#[path = "linux/follow.rs"]
+mod follow;
 #[cfg(windows)]
 mod follower;
 #[cfg(windows)]
 mod journal;
+#[cfg(target_os = "linux")]
+#[path = "linux/kernel.rs"]
+mod kernel;
+#[cfg(target_os = "linux")]
+#[path = "linux/mounts.rs"]
+mod mounts;
 #[cfg(any(windows, target_os = "linux"))]
 mod ntfs;
 #[cfg(target_os = "linux")]
@@ -18,8 +27,14 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
+#[cfg(target_os = "linux")]
+#[path = "linux/read.rs"]
+mod read;
 #[cfg(any(windows, test))]
 mod record;
+#[cfg(target_os = "linux")]
+#[path = "linux/subvolume.rs"]
+mod subvolume;
 mod walk;
 
 use std::path::{Path, PathBuf};
@@ -29,12 +44,20 @@ use std::{fmt, io};
 
 use ggb_core::{BuildError, IndexBuilder};
 
+#[cfg(target_os = "linux")]
+pub use follow::{Contents, FollowError, Follower, Stats, rule_of};
 #[cfg(windows)]
 pub use follower::{Contents, FollowError, Follower, OPEN_FILES, SECOND_LOOK, Scan, Scanned, Start, Stats, scan_table};
 #[cfg(windows)]
 pub use journal::{Journal, JournalError, OpenFiles, Position, Touched, Updates, make_journal};
+#[cfg(target_os = "linux")]
+pub use mounts::followed_mounts;
 #[cfg(any(windows, target_os = "linux"))]
 pub use ntfs::NtfsTable;
+#[cfg(target_os = "linux")]
+pub use read::Rule;
+#[cfg(target_os = "linux")]
+pub use subvolume::is_on_drive;
 pub use walk::Walker;
 
 /// A way of finding every file under a folder.

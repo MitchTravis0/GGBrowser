@@ -35,6 +35,36 @@ pub struct Name {
     pub name: Vec<u8>,
 }
 
+/// What is at one name in a folder now. For systems that report the names that changed, not the files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub folder: u64,
+    /// See `Entry::name`.
+    pub name: Vec<u8>,
+    /// `None` if nothing has this name now.
+    pub found: Option<Found>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// See `Change::file`, except that it may be used again after the file is gone.
+    pub file: u64,
+    pub size: u64,
+    /// Seconds since 1970, UTC.
+    pub modified: i64,
+    pub is_dir: bool,
+}
+
+/// What is left to do after `Live::apply_seen`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    /// Folders that are gone, or were moved out of sight for now.
+    pub gone: Vec<u64>,
+    /// The other names, with their folders, of files that lost one. The file may also have changed under the
+    /// name that is gone, so look at these too.
+    pub look: Vec<(u64, Vec<u8>)>,
+}
+
 /// An index that can change.
 ///
 /// Changes add entries at the end and mark old ones as gone. `compact` removes those.
@@ -128,6 +158,97 @@ impl Live {
         }
         self.connect(had_lost);
         Ok(())
+    }
+
+    /// Applies what was seen at some names, and new dates of folders. If a name comes more than once, the
+    /// last one counts.
+    ///
+    /// If there is an error, nothing was changed.
+    pub fn apply_seen(&mut self, seen: &[Seen], dates: &[(u64, i64)]) -> Result<Left, BuildError> {
+        let mut touched = HashMap::<(u64, &[u8]), Option<Found>>::new();
+        // Every file that has one of these names now, with those names, or that had one before.
+        let mut files = HashMap::<u64, (Option<Found>, Vec<Name>)>::new();
+        // The last one first, because a folder that is moved meanwhile can be seen in two places.
+        for Seen { folder, name, found } in seen.iter().rev() {
+            if touched.contains_key(&(*folder, &**name)) {
+                continue;
+            }
+            touched.insert((*folder, name), *found);
+            if let Some(found) = found {
+                let (now, names) = files.entry(found.file).or_default();
+                now.get_or_insert(*found);
+                names.push(Name { folder: Some(*folder), name: name.clone() });
+            }
+        }
+        let is_known = |(&(folder, name), found): (&(u64, &[u8]), &Option<Found>)| {
+            found.is_some_and(|found| {
+                self.entries(found.file).any(|id| self.folder_of(id) == Some(folder) && self.index.name(id) == name)
+            })
+        };
+        if !touched.iter().all(is_known) {
+            // One pass over everything takes about a millisecond, and saves a table of all names.
+            let mut is_touched = vec![false; self.index.len()];
+            for (folder, _) in touched.keys() {
+                if let Some(id) = self.folder(*folder) {
+                    is_touched[id as usize] = true;
+                }
+            }
+            for (i, &parent) in self.index.parents.iter().enumerate() {
+                if parent != NO_PARENT
+                    && is_touched[parent as usize]
+                    && touched.contains_key(&(self.files[parent as usize], self.index.name(i as u32)))
+                {
+                    files.entry(self.files[i]).or_default();
+                }
+            }
+            for (&id, &folder) in &self.waiting {
+                if touched.contains_key(&(folder, self.index.name(id))) {
+                    files.entry(self.files[id as usize]).or_default();
+                }
+            }
+        }
+
+        let mut left = Left::default();
+        let mut changes = Vec::with_capacity(files.len());
+        for (file, (found, mut names)) in files {
+            let old: Vec<u32> = self.entries(file).collect();
+            let was = old.first().map(|&id| Found {
+                file,
+                size: self.index.size(id),
+                modified: self.index.modified(id),
+                is_dir: self.index.is_dir(id),
+            });
+            let Some(now) = found.or(was) else { continue };
+            for id in old {
+                let (folder, name) = (self.folder_of(id), self.index.name(id));
+                let is_kept = folder.is_none_or(|folder| !touched.contains_key(&(folder, name)));
+                // Another kind of file means that this one got the number of an older one.
+                if is_kept && self.index.is_dir(id) == now.is_dir {
+                    names.push(Name { folder, name: name.to_vec() });
+                }
+            }
+            if names.is_empty() && now.is_dir {
+                left.gone.push(file);
+            }
+            if found.is_none() && !now.is_dir {
+                left.look.extend(names.iter().filter_map(|name| Some((name.folder?, name.name.clone()))));
+            }
+            changes.push(Change { file, names, size: now.size, modified: now.modified, is_dir: now.is_dir });
+        }
+        // So that the same changes always give the same index.
+        changes.sort_unstable_by_key(|change| change.file);
+        self.apply(&changes)?;
+        for &(folder, date) in dates {
+            if let Some(id) = self.folder(folder) {
+                self.index.modified[id as usize] = date;
+            }
+        }
+        Ok(left)
+    }
+
+    /// The entry of a folder, if there is one.
+    pub fn folder(&self, file: u64) -> Option<u32> {
+        self.entries(file).find(|&id| self.index.is_dir(id))
     }
 
     /// Changes whenever something was added, removed, renamed or moved, or got another ID. A `Visible`
@@ -364,10 +485,6 @@ impl Live {
         self.by_file.iter_hash(hash(file)).copied().filter(move |&id| self.files[id as usize] == file)
     }
 
-    fn folder(&self, file: u64) -> Option<u32> {
-        self.entries(file).find(|&id| self.index.is_dir(id))
-    }
-
     fn fill_table(&mut self) {
         let files = &self.files;
         self.by_file.clear();
@@ -514,5 +631,133 @@ mod tests {
             assert_eq!(live.apply(&[file(2, 1, "good"), file(3, 1, name)]), Err(BuildError::BadName));
         }
         assert_eq!(paths(&live), ["C:"]);
+    }
+
+    /// A made-up drive whose files have names in several folders and whose numbers are used again.
+    #[test]
+    fn names_seen_in_any_order() {
+        use std::collections::{BTreeMap, BTreeSet};
+        type Drive = BTreeMap<(u64, String), Found>;
+        fn listed(live: &Live) -> BTreeSet<(Option<u64>, String, u64, u64, i64, bool)> {
+            let index = live.index();
+            let all = index.visible(|_| true);
+            (0..index.len() as u32)
+                .filter(|&id| all.contains(id))
+                .map(|id| {
+                    let name = String::from_utf8(index.name(id).to_vec()).unwrap();
+                    let folder = index.parent(id).map(|parent| live.file(parent));
+                    (folder, name, live.file(id), index.size(id), index.modified(id), index.is_dir(id))
+                })
+                .collect()
+        }
+        let mut state = 7u64;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        for round in 0..200 {
+            let mut drive = Drive::new();
+            let mut live = live(&[]);
+            live.apply(&[folder(1, 0, "/")]).unwrap();
+            let mut top_date = 0;
+            for step in 0..60 {
+                // Several changes, of which only the names are known afterwards.
+                let mut names = Vec::new();
+                let before = drive.clone();
+                for _ in 0..=random(6) {
+                    let folders: Vec<u64> =
+                        [1].into_iter().chain(drive.values().filter(|f| f.is_dir).map(|f| f.file)).collect();
+                    let free = (2..).find(|file| drive.values().all(|found| found.file != *file)).unwrap();
+                    let place = (folders[random(folders.len())], format!("n{}", random(4)));
+                    let some = drive.keys().nth(random(drive.len().max(1))).cloned();
+                    match (random(6), some) {
+                        (0 | 1, _) if !drive.contains_key(&place) => {
+                            let is_dir = random(2) == 0;
+                            let size = if is_dir { 0 } else { step };
+                            drive.insert(place.clone(), Found { file: free, size, modified: 0, is_dir });
+                            names.push(place);
+                        }
+                        (2, Some(old)) => {
+                            let found = drive[&old];
+                            if !found.is_dir || drive.keys().all(|(folder, _)| *folder != found.file) {
+                                drive.remove(&old);
+                                names.push(old);
+                            }
+                        }
+                        (3, Some(old)) if !drive.contains_key(&place) => {
+                            let mut above = place.0;
+                            while above != 1 && above != drive[&old].file {
+                                above = drive.iter().find(|(_, found)| found.file == above).unwrap().0.0;
+                            }
+                            // A folder can't go into itself.
+                            if above == 1 {
+                                let found = drive.remove(&old).unwrap();
+                                drive.insert(place.clone(), found);
+                                names.extend([old, place]);
+                            }
+                        }
+                        (4, Some(old)) if !drive[&old].is_dir && !drive.contains_key(&place) => {
+                            drive.insert(place.clone(), drive[&old]);
+                            names.push(place);
+                        }
+                        // Nobody can know what was written through a name that came and went unseen.
+                        (5, Some(old))
+                            if !drive[&old].is_dir && before.get(&old).is_some_and(|f| f.file == drive[&old].file) =>
+                        {
+                            let file = drive[&old].file;
+                            for found in drive.values_mut().filter(|found| found.file == file) {
+                                found.size += 100;
+                            }
+                            names.push(old);
+                        }
+                        _ => top_date += 1,
+                    }
+                }
+                let mut seen: Vec<Seen> = names
+                    .into_iter()
+                    .map(|key| Seen { found: drive.get(&key).copied(), folder: key.0, name: key.1.into_bytes() })
+                    .collect();
+                for i in (1..seen.len()).rev() {
+                    seen.swap(i, random(i + 1));
+                }
+                let left = live.apply_seen(&seen, &[(1, top_date)]).unwrap();
+                let again: Vec<Seen> = left
+                    .look
+                    .into_iter()
+                    .map(|(folder, name)| {
+                        let key = (folder, String::from_utf8(name.clone()).unwrap());
+                        Seen { folder, name, found: drive.get(&key).copied() }
+                    })
+                    .collect();
+                assert_eq!(live.apply_seen(&again, &[]).unwrap(), Left::default());
+                if step % 20 == 0 {
+                    live.compact();
+                }
+                let mut wanted: BTreeSet<_> = drive
+                    .iter()
+                    .map(|((folder, name), f)| (Some(*folder), name.clone(), f.file, f.size, f.modified, f.is_dir))
+                    .collect();
+                wanted.insert((None, "/".into(), 1, 10, top_date, true));
+                assert_eq!(listed(&live), wanted, "round {round}, step {step}");
+                assert_eq!(live.waiting(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_between_two_places() {
+        let mut live = live(&[]);
+        live.apply(&[folder(1, 0, "/"), folder(2, 1, "a"), folder(3, 1, "b"), folder(4, 2, "x"), file(5, 4, "in")])
+            .unwrap();
+        let seen = |folder, name: &str, found| Seen { folder, name: name.into(), found };
+        let x = Found { file: 4, size: 0, modified: 0, is_dir: true };
+        assert_eq!(live.apply_seen(&[seen(2, "x", None)], &[]).unwrap().gone, [4]);
+        assert_eq!(live.index().visible(|_| true).count(), 3);
+        assert_eq!(live.apply_seen(&[seen(3, "y", Some(x))], &[]).unwrap(), Left::default());
+        assert_eq!(live.index().visible(|_| true).count(), 5);
+        // Seen in both, and the later look is right.
+        live.apply_seen(&[seen(3, "y", Some(x)), seen(2, "x", Some(x))], &[]).unwrap();
+        let id = live.folder(4).unwrap();
+        assert_eq!(live.index().path(id, b'/'), b"/a/x");
     }
 }

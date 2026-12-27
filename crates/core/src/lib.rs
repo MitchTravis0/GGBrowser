@@ -15,7 +15,7 @@ mod visible;
 
 pub use fold::fold_char;
 pub use index::{BuildError, Entry, Index, IndexBuilder};
-pub use live::{Change, Live, Name};
+pub use live::{Change, Found, Left, Live, Name, Seen};
 pub use order::{By, Order, Rank, natural};
 pub use query::{Query, QueryError};
 pub use search::Results;

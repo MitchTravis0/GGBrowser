@@ -1230,6 +1230,7 @@ name = "ggb-platform"
 version = "0.1.0"
 dependencies = [
  "ggb-core",
+ "libc",
  "ntfs-mft",
  "rayon",
  "rustix 1.1.7",
@@ -1242,6 +1243,8 @@ version = "0.1.0"
 dependencies = [
  "ggb-core",
  "ggb-platform",
+ "libc",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
  "winresource",
 ]

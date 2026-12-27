@@ -20,7 +20,7 @@ const MOST_FROM_FILE: usize = 100_000;
 pub enum Source {
     /// An index of made-up names, for measuring.
     File(PathBuf),
-    /// The service, by the name of its pipe.
+    /// The service, by the name of its pipe or socket.
     Service(String),
 }
 
@@ -28,7 +28,6 @@ mod slow;
 
 /// An app must not trust a service that anyone but Windows or an administrator runs. Only a build
 /// for testing does.
-#[cfg(windows)]
 pub(crate) const RUN_BY: ggb_service::client::RunBy = if cfg!(feature = "own-service") {
     ggb_service::client::RunBy::AlsoThisAccount
 } else {
@@ -89,7 +88,12 @@ impl Wanted {
     }
 
     fn query(&self) -> String {
-        self.query_in(self.place.as_ref().map(|place| place.display().to_string()).as_deref())
+        // On Linux, a folder is often reached through a link, but the service only knows its real path.
+        let real = self.place.as_ref().map(|place| match cfg!(windows) {
+            true => place.clone(),
+            false => std::fs::canonicalize(place).unwrap_or_else(|_| place.clone()),
+        });
+        self.query_in(real.map(|place| place.display().to_string()).as_deref())
     }
 
     fn query_in(&self, place: Option<&str>) -> String {
@@ -168,9 +172,11 @@ impl Found {
             }
             Self::Real(results) => {
                 let item = &results.items[row];
-                let cut = item.path.iter().rposition(|&byte| byte == b'\\');
+                let cut = item.path.iter().rposition(|&byte| byte == std::path::MAIN_SEPARATOR as u8);
                 let (folder, name) =
                     cut.map_or((&[][..], &item.path[..]), |cut| (&item.path[..cut], &item.path[cut + 1..]));
+                // On Linux, the top of everything is just its separator.
+                let folder = if folder.is_empty() { &item.path[..cut.map_or(0, |cut| cut + 1)] } else { folder };
                 Row {
                     name: text(name),
                     folder: text(folder),
@@ -293,10 +299,7 @@ impl Searcher {
                 Ok(index) => search_file(&Arc::new(index), &for_thread),
                 Err(error) => for_thread.notice(Some(format!("Can't open the index: {error}"))),
             },
-            #[cfg(windows)]
             Source::Service(pipe) => service::run(&pipe, &for_thread),
-            #[cfg(not(windows))]
-            Source::Service(_) => slow::run(&for_thread),
         });
         Self(shared)
     }
@@ -371,7 +374,6 @@ fn search_index(index: &Arc<Index>, wanted: &Wanted, text: &str, before: Duratio
     true
 }
 
-#[cfg(windows)]
 mod service {
     use std::io;
 
@@ -544,11 +546,20 @@ mod service {
         ready
     }
 
+    /// Whether one of these drives holds this folder.
+    #[cfg(windows)]
     fn is_indexed(drives: &[Drive], place: &Path) -> bool {
         let place = place.to_string_lossy();
         drives
             .iter()
             .any(|drive| place.get(..drive.name.len()).is_some_and(|start| start.eq_ignore_ascii_case(&drive.name)))
+    }
+
+    #[cfg(not(windows))]
+    fn is_indexed(drives: &[Drive], place: &Path) -> bool {
+        let drives: Vec<_> = drives.iter().map(|drive| Path::new(&drive.name)).collect();
+        // One that is gone holds nothing, and only the service can say so.
+        std::fs::metadata(place).is_err() || ggb_platform::is_on_drive(place, &drives)
     }
 
     fn describe(drives: &[Drive]) -> Option<String> {
@@ -576,6 +587,7 @@ mod service {
     mod tests {
         use super::*;
 
+        #[cfg(windows)]
         #[test]
         fn says_when_a_drive_is_not_indexed() {
             let drives = [Drive { name: "C:".into(), state: DriveState::Ready }];
@@ -625,6 +637,15 @@ mod tests {
         Found::Real(Arc::new(Results { total: 0, missing_drives: 0, items: paths.iter().map(item).collect() }))
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn paths_are_split_into_name_and_folder() {
+        let found = found(&["/a/b.txt", "/b.txt"]);
+        let rows: Vec<_> = (0..2).map(|row| found.row(row)).map(|row| (row.folder, row.name)).collect();
+        assert_eq!(rows, [("/a", "b.txt"), ("/", "b.txt")].map(|(folder, name)| (folder.into(), name.into())));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn paths_are_split_into_name_and_folder() {
         let found = found(&[r"C:\a\b.txt", r"C:\b.txt", "C:"]);

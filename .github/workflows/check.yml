@@ -34,3 +34,16 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: bash .github/test.sh
         shell: bash
+      # These need root and a drive of their own.
+      - run: |
+          cargo test --locked --no-run --features ggb-app/own-service -p ggb-platform -p ggb-service -p ggb-app \
+            --test linux --test linux_service 2>&1 | tee programs.txt
+          grep -oP 'Executable.*\(\K[^)]+' programs.txt > list.txt
+          test "$(wc -l < list.txt)" = 3
+          sudo apt-get install -y --no-install-recommends btrfs-progs
+          while read -r program; do
+            for kind in ext4 btrfs; do
+              sudo GGB_KIND=$kind bash scripts/linux-tests.sh "$PWD/$program" --ignored --test-threads 1
+            done
+          done < list.txt
+        shell: bash

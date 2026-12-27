@@ -72,7 +72,7 @@ pub const SLOW: Duration = Duration::from_millis(500);
 /// Most folders are listed within this time. Waiting for it avoids a flash of an empty list.
 const MOMENT: Duration = Duration::from_millis(15);
 /// The name of the service's pipe.
-pub const SERVICE: &str = r"\\.\pipe\ggbrowser";
+pub const SERVICE: &str = ggb_service::PIPE;
 
 /// Opens a file, and says whether the user agreed.
 pub type Opener = Arc<dyn Fn(&Path, Owner) -> io::Result<bool> + Send + Sync>;

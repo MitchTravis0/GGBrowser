@@ -110,6 +110,10 @@ impl Rule {
         Ok(Self(bytes))
     }
 
+    pub fn size(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }

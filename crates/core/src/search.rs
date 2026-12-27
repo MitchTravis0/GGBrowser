@@ -224,6 +224,9 @@ impl Index {
             }
         }
 
+        if plan.visible.is_some_and(|visible| !visible.is_listed(i as u32)) {
+            return;
+        }
         found.total += 1;
         let len = u64::from(self.name_at[i + 1] - self.name_at[i]);
         let words = &query.words;

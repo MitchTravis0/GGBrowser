@@ -60,6 +60,11 @@ impl Contents {
         self.permissions.get(&folder).copied()
     }
 
+    /// Entries that are only there for the paths. Drives of Windows have none.
+    pub fn unlisted(&self) -> impl Iterator<Item = u32> {
+        std::iter::empty()
+    }
+
     /// All folders with the number of their permissions.
     pub fn folders(&self) -> impl Iterator<Item = (u64, u32)> {
         self.permissions.iter().map(|(&folder, &number)| (folder, number))

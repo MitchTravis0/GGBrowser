@@ -1,30 +1,29 @@
 //! Starts everything and takes connections.
 
-use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ggb_platform::Scan;
-
 use crate::access::{User, private_folder, read_any_rule};
-use crate::client;
-use crate::drive::Drive;
-use crate::pipe;
+use crate::drive::{Drive, HowToRead};
+use crate::pipe::{self, Listener, Stream};
 use crate::places::Places;
 use crate::protocol::{Reply, Request};
 use crate::session::Session;
 
 pub struct Settings {
-    /// Such as `\\.\pipe\ggbrowser`.
+    /// Such as `\\.\pipe\ggbrowser` or `/run/ggbrowser/socket`.
     pub pipe: String,
     /// For the saved indexes. Made if it doesn't exist, and closed to other users.
     pub data: PathBuf,
-    /// Such as `C:`, with the way to scan it.
-    pub drives: Vec<(String, Box<dyn Fn() -> Scan + Send>)>,
+    /// Such as `C:` or `/home`.
+    pub drives: Vec<(String, HowToRead)>,
     /// How to give a drive a change journal if it has none. Without this, such a drive can't be indexed.
+    #[cfg(windows)]
     pub make_journal: Option<fn(&Path) -> io::Result<()>>,
     /// Gets a line for each event. They never hold file names.
     pub log: Box<dyn Fn(&str) + Send + Sync>,
@@ -39,6 +38,7 @@ pub struct Service {
 
 pub struct Shared {
     pub data: PathBuf,
+    #[cfg(windows)]
     pub make_journal: Option<fn(&Path) -> io::Result<()>>,
     drives: Vec<Drive>,
     sessions: Mutex<Vec<Weak<Session>>>,
@@ -77,7 +77,7 @@ impl Shared {
     }
 
     /// Answers one program until it hangs up or sends nonsense.
-    fn serve(&self, mut pipe: File) -> io::Result<()> {
+    fn serve(&self, mut pipe: Stream) -> io::Result<()> {
         let mut session = None;
         loop {
             let request = Request::receive(&mut pipe)?;
@@ -105,19 +105,17 @@ impl Shared {
 
 impl Service {
     pub fn start(settings: Settings) -> io::Result<Self> {
-        let Settings { pipe: name, data, drives, make_journal, log } = settings;
+        let Settings { pipe: name, data, drives, log, .. } = settings;
+        #[cfg(windows)]
+        let make_journal = settings.make_journal;
         private_folder(&data)?;
         if !read_any_rule()? {
             log("not an administrator, so folders closed to this account stay hidden from everyone");
         }
-        let first = pipe::listen(&name, true).map_err(|error| match error.kind() {
-            io::ErrorKind::PermissionDenied => {
-                io::Error::new(error.kind(), "the service is already running, or another program has taken its name")
-            }
-            _ => error,
-        })?;
+        let listener = Listener::new(&name)?;
         let shared = Arc::new(Shared {
             data,
+            #[cfg(windows)]
             make_journal,
             drives: drives.iter().map(|(name, _)| Drive::new(name.clone())).collect(),
             sessions: Mutex::default(),
@@ -131,8 +129,8 @@ impl Service {
             let shared = shared.clone();
             threads.push(std::thread::spawn(move || shared.drives[at].run(&shared, at, scan)));
         }
-        let (name, for_thread) = (name.clone(), (name, shared.clone()));
-        threads.push(std::thread::spawn(move || accept(&for_thread.0, first, &for_thread.1)));
+        let for_thread = shared.clone();
+        threads.push(std::thread::spawn(move || accept(listener, &for_thread)));
         Ok(Self { shared, pipe: name, threads })
     }
 
@@ -149,7 +147,7 @@ impl Drop for Service {
         *self.shared.stop.lock().unwrap_or_else(|error| error.into_inner()) = true;
         self.shared.stopped.notify_all();
         // Wakes the thread that waits for a connection.
-        let _ = client::open(&self.pipe);
+        let _ = pipe::open(&self.pipe);
         for thread in self.threads.drain(..) {
             if thread.join().is_err() {
                 self.shared.log("a part of the service broke down");
@@ -160,30 +158,18 @@ impl Drop for Service {
     }
 }
 
-fn accept(name: &str, mut pipe: File, shared: &Arc<Shared>) {
+fn accept(mut listener: Listener, shared: &Arc<Shared>) {
     loop {
-        let result = pipe::wait(&pipe);
+        let client = listener.accept(|error| {
+            shared.log(&format!("can't take more connections: {error}"));
+            shared.wait(Duration::from_secs(1))
+        });
         if shared.stopping() {
             return;
         }
-        // Always keep an end open, so that no other program can take the name.
-        let next = loop {
-            match pipe::listen(name, false) {
-                Ok(next) => break next,
-                Err(error) => {
-                    shared.log(&format!("can't take more connections: {error}"));
-                    if shared.wait(Duration::from_secs(1)) {
-                        return;
-                    }
-                }
-            }
-        };
-        let mut client = std::mem::replace(&mut pipe, next);
         // It can hang up before we get to it.
-        if result.is_err() {
-            continue;
-        }
-        let Ok(session) = pipe::session_of(&client) else { continue };
+        let Some(mut client) = client else { continue };
+        let Ok(session) = pipe::person_of(&client) else { continue };
         let Some(place) = shared.places.take(session) else {
             // Fits in the pipe's buffer, so a client that doesn't read can't hold us up.
             let _ =
