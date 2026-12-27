@@ -24,7 +24,7 @@ For Windows and Linux. Free and open source.
 
 <sub>Typical times on our own PCs. [All numbers and how we measured them](#how-fast-is-it).</sub>
 
-> **Early days:** this is version 0.1, and hardly anyone has used it yet. Try file actions on unimportant files first, and keep backups.
+> **Early days:** this is version 0.2, and only a few people have used it yet. Try file actions on unimportant files first, and keep backups.
 
 ## What it does
 
@@ -108,7 +108,7 @@ To remove it, use Windows' list of installed apps. That also removes the search 
 
 ### Linux
 
-The next version, 0.2, will come with a `.deb` package for 64-bit PCs with Ubuntu 22.04, Mint 21, Pop!_OS 22.04, Debian 12 or newer:
+On 64-bit PCs with Ubuntu 22.04, Mint 21, Pop!_OS 22.04, Debian 12 or newer, download the `.deb` file from [Releases](https://github.com/MitchTravis0/GGBrowser/releases) (from version 0.2 on). Then run this in the folder where it is:
 
 ```sh
 sudo apt install ./ggbrowser_*_amd64.deb

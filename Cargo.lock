@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "accesskit_consumer",
  "eframe",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ggb-core",
  "ggb-platform",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.2",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ggb-core",
  "libc",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ggb-core",
  "ggb-platform",
