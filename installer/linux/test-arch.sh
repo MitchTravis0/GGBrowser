@@ -47,7 +47,12 @@ inside bash -euxo pipefail <<'END'
     su builder -c 'cd ~/package && GGB_SOURCE=git+file:///checkout makepkg -s --noconfirm'
     ls -l /home/builder/package/*.pkg.tar.*
 END
-inside bash -euxo pipefail <<'END'
+explain() {
+    { set +x; } 2> /dev/null
+    inside bash -c "pacman -S --noconfirm strace > /dev/null; bash /checkout/installer/linux/explain.sh" 2>&1
+    exit 1
+}
+inside bash -euxo pipefail <<'END' || explain
     package=$(ls /home/builder/package/*.pkg.tar.*)
     # In the home folders, which are a subvolume of their own.
     GGB_INSTALL='pacman -U --noconfirm' GGB_REMOVE='pacman -R --noconfirm ggbrowser-git' GGB_PLACE=/data/home \

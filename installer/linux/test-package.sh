@@ -20,6 +20,7 @@ ready() {
             set -x
             return
         fi
+        ! grep -q "Failed$" <<< "$states" || break
         # Whether it goes on, or is stuck.
         [ $((try % 60)) != 0 ] || progress
         sleep .5
