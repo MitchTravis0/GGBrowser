@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "accesskit_consumer",
  "aes",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ggb-core",
  "ggb-platform",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.2",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ggb-core",
  "libc",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "ggb-service"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ggb-core",
  "ggb-platform",

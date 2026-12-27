@@ -24,21 +24,27 @@ For Windows and Linux. Free and open source.
 
 <sub>Typical times on our own PCs. [All numbers and how we measured them](#how-fast-is-it).</sub>
 
-> **Early days:** this is version 0.2, and only a few people have used it yet. Try file actions on unimportant files first, and keep backups.
+> **Early days:** this is version 0.3, and only a few people have used it yet. Try file actions on unimportant files first, and keep backups.
 
 ## What it does
 
-**Finds files as you type.** By name, on all your built-in drives at once: NTFS on Windows, ext4 and Btrfs on Linux. Narrow it down with a click, or type filters such as `ext:pdf,docx`, `size:>10m`, `date:2024` or `under:"C:\My Files"`.
+**Finds files as you type.** By name, on all your built-in drives at once: NTFS on Windows, ext4 and Btrfs on Linux. Narrow it down with a click, or type filters such as `ext:pdf,docx`, `size:>10m`, `date:2024` or `under:"C:\My Files"`. Save searches you need often in the side bar. A shortcut can open the search from any program.
 
 **Shows you what's inside.** A preview beside the list, and a grid for folders full of pictures.
 
 ![A folder of landscape pictures as a grid, with a preview of the selected one](docs/grid.png)
 
-**Makes tidying up easy.** Two folders side by side, tabs, pinned folders, and dragging, also to and from Explorer. Copy, move, rename and delete, with undo where that is possible.
+**Shows you what takes space.** The list tells how large folders are, and F7 draws a map of a folder or a whole drive, coloured by type or by size.
+
+![A map of a home folder: large blocks for videos and music, small ones for documents](docs/space.png)
+
+**Makes tidying up easy.** Two folders side by side, tabs, pinned folders, and dragging, also to and from Explorer. Copy, move, rename and delete, with undo where that is possible. Rename many files at once, and see every new name before anything happens.
 
 ![Two folders side by side](docs/split.png)
 
-**Works without the mouse.** Ctrl+K lists every action with its key, so there is nothing to memorise.
+**Handles archives.** ZIP, 7z and tar files open like folders. Take out only what you need, extract everything, or make your own ZIP, 7z and tar.zst, with a password for ZIP and 7z if you like.
+
+**Works without the mouse.** Ctrl+K lists every action with its key, so there is nothing to memorise. New here? The **?** button opens a short tour and a list of all keys.
 
 ![The list of all actions, with their keys](docs/actions.png)
 
@@ -144,6 +150,8 @@ You can leave the service out. Then GGBrowser still browses, and searches inside
 
 - Fast search covers built-in NTFS drives. Others, such as most USB sticks, are searched folder by folder.
 - On Linux, fast search covers built-in ext4 and Btrfs drives. What is in Btrfs snapshots is left out. It was only tried on a few systems, one of them a real desktop.
+- No RAR archives. What is in an archive can't be changed, only taken out.
+- The shortcut that works in any program is set up by the app on Windows. On Linux, it shows you what to add to your desktop's settings.
 - Not tested yet: network drives, OneDrive files that aren't on the PC, and PCs with several people signed in.
 
 ## Build it
