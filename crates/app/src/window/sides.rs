@@ -32,9 +32,9 @@ pub(super) struct Side {
 }
 
 impl Side {
-    fn new(archives: Arc<Archives>, ctx: &egui::Context) -> Self {
+    fn new(archives: Arc<Archives>, sizes: Source, ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
-        let browser = Browser::with(archives, move || ctx.request_repaint());
+        let browser = Browser::with(archives, Some(sizes), move || ctx.request_repaint());
         browser.sort(Order::new(By::Name, false));
         Self {
             text: String::new(),
@@ -160,7 +160,7 @@ impl Window {
         }
         // The new one begins in the same folder, and the old one stays where it was.
         let kept = Kept::at(self.place.clone(), self.folder_order);
-        self.other = Some(Side::new(self.archives.clone(), &self.ctx));
+        self.other = Some(Side::new(self.archives.clone(), self.source.clone(), &self.ctx));
         self.with_other(|window| window.restore(kept));
     }
 
@@ -196,7 +196,7 @@ impl Window {
         match other {
             Some(kept) => {
                 if self.other.is_none() {
-                    self.other = Some(Side::new(self.archives.clone(), &self.ctx));
+                    self.other = Some(Side::new(self.archives.clone(), self.source.clone(), &self.ctx));
                 }
                 self.with_other(|window| window.restore(kept));
             }

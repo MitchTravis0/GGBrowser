@@ -52,7 +52,9 @@ use crate::{renames, renaming};
 mod carry;
 mod commands;
 mod filters;
+pub mod guide;
 mod look;
+mod saving;
 mod shortcut;
 mod sides;
 mod space;
@@ -183,6 +185,8 @@ pub struct Window {
     browser: Browser,
     drives: Drives,
     /// What is known about archives, for both sides and all tabs.
+    /// Where searches and the sizes of folders come from.
+    source: Source,
     archives: Arc<Archives>,
     settings: Settings,
     /// Whether the window is wide enough for it.
@@ -238,6 +242,11 @@ pub struct Window {
     packing: Option<packing::Question>,
     renaming: Option<renaming::Question>,
     anywhere: shortcut::Anywhere,
+    guide: Option<guide::Guide>,
+    /// Where the parts are that the guide shows.
+    marks: Vec<(guide::Mark, Rect)>,
+    /// The box for the name of a search.
+    saving: Option<saving::Saving>,
     /// What came of the first part of the same action, which went to the trash.
     first_part: Option<(String, Vec<String>)>,
     closing: Closing,
@@ -315,7 +324,7 @@ impl Window {
             std::thread::spawn(move || inside::remove_old_copies(&copies));
         }
         let archives: Arc<Archives> = Arc::default();
-        let browser = Browser::with(archives.clone(), move || for_folder.request_repaint());
+        let browser = Browser::with(archives.clone(), Some(source.clone()), move || for_folder.request_repaint());
         browser.sort(Order::new(By::Name, false));
         browser.open(options.folder.clone());
         Self {
@@ -327,9 +336,10 @@ impl Window {
             folder_order: Order::new(By::Name, false),
             search_order: Order::default(),
             filter: Filter::default(),
-            searcher: Searcher::start(source, move || for_search.request_repaint()),
+            searcher: Searcher::start(source.clone(), move || for_search.request_repaint()),
             browser,
             drives: Drives::new(move || for_drives.request_repaint()),
+            source,
             archives,
             settings,
             has_sidebar: false,
@@ -363,6 +373,9 @@ impl Window {
             packing: None,
             renaming: None,
             anywhere: shortcut::Anywhere::new(options.shortcut),
+            guide: None,
+            marks: Vec::new(),
+            saving: None,
             seek_all: HashSet::new(),
             first_part: None,
             closing: Closing::No,
@@ -1064,6 +1077,8 @@ impl Window {
             || self.renaming.is_some()
             || self.finder.is_some()
             || self.anywhere.is_asking()
+            || self.saving.is_some()
+            || self.guide.is_some()
     }
 
     /// The question that is open.
@@ -1607,9 +1622,10 @@ impl Window {
             }
             ui.add_space(6.0);
             let with_buttons = ui.available_width() > 600.0;
-            let buttons = if with_buttons { 6.0 * 38.0 + 6.0 } else { 0.0 };
+            let buttons = if with_buttons { 7.0 * 38.0 + 6.0 } else { 38.0 + 6.0 };
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width() - buttons, BAR), Sense::hover());
             ui.painter().rect_filled(bar, 10.0, colors.hover);
+            self.mark(guide::Mark::Bar, bar);
             let inside = egui::UiBuilder::new()
                 .max_rect(bar.shrink2(vec2(6.0, 0.0)))
                 .layout(egui::Layout::left_to_right(Align::Center));
@@ -1617,8 +1633,8 @@ impl Window {
                 self.path(ui);
                 self.search_box(ui);
             });
+            ui.add_space(6.0);
             if with_buttons {
-                ui.add_space(6.0);
                 let view =
                     if self.settings.is_grid() { (Icon::List, "Show as list") } else { (Icon::Grid, "Show as grid") };
                 let split = if self.other.is_some() { "One folder" } else { "Two folders side by side" };
@@ -1636,6 +1652,7 @@ impl Window {
                     (Icon::Panel, preview, "Ctrl+P", Do::Preview),
                     (Icon::More, "All actions", "Ctrl+K", Do::Open),
                 ] {
+                    self.mark(guide::Mark::Button(icon), button_at(ui, bar));
                     if icon_button(ui, icon, 36.0, icon == Icon::More || self.can(action), name, key) {
                         match icon {
                             Icon::More => self.finder = Some(Finder::default()),
@@ -1643,6 +1660,11 @@ impl Window {
                         }
                     }
                 }
+            }
+            // Also in a narrow window, where new users need it most.
+            self.mark(guide::Mark::Button(Icon::Help), button_at(ui, bar));
+            if icon_button(ui, Icon::Help, 36.0, true, "Tour and keyboard shortcuts", "F1") {
+                self.pending = Some(Do::Help);
             }
         });
     }
@@ -1761,6 +1783,7 @@ impl Window {
                     }
                 });
             }
+            self.saved_searches(ui);
             side_title(ui, if cfg!(windows) { "Drives" } else { "Places" });
             for drive in self.drives.list().iter() {
                 let response = side_drive(ui, drive, is_here(Some(&drive.path)));
@@ -2095,6 +2118,7 @@ impl Window {
             name: path.file_name().unwrap_or(path.as_os_str()).to_owned(),
             path: Some(path.clone()),
             size: 0,
+            inside: None,
             modified: Some(*time),
             is_dir: false,
             hidden: false,
@@ -2383,6 +2407,7 @@ impl Window {
     /// Draws everything.
     pub fn show(&mut self, ui: &mut Ui) {
         self.desk.borrow_mut().targets.clear();
+        self.marks.clear();
         let in_front = ui.input(|input| input.focused);
         self.searcher.set_in_front(in_front);
         self.browser.set_in_front(in_front);
@@ -2396,7 +2421,8 @@ impl Window {
         if self.has_sidebar {
             let frame = egui::Frame::new().fill(colors.side).inner_margin(egui::Margin::symmetric(10, 12));
             let panel = egui::Panel::left("places").resizable(false).show_separator_line(false).exact_size(232.0);
-            panel.frame(frame).show(ui, |ui| self.sidebar(ui));
+            let panel = panel.frame(frame).show(ui, |ui| self.sidebar(ui));
+            self.mark(guide::Mark::Side, panel.response.rect);
         }
         let around = |top, bottom| {
             let margin = egui::Margin { left: 14, right: 14, top, bottom };
@@ -2406,7 +2432,8 @@ impl Window {
             let frame = egui::Frame::new().fill(colors.back).inner_margin(egui::Margin::symmetric(14, 14));
             let panel =
                 egui::Panel::right("preview").resizable(false).show_separator_line(false).exact_size(tiles::PANEL);
-            panel.frame(frame).show(ui, |ui| self.panel(ui));
+            let panel = panel.frame(frame).show(ui, |ui| self.panel(ui));
+            self.mark(guide::Mark::Preview, panel.response.rect);
         }
         egui::Panel::top("search").show_separator_line(false).frame(around(10, 4)).show(ui, |ui| {
             self.tab_row(ui);
@@ -2419,7 +2446,12 @@ impl Window {
             {
                 ui.ctx().request_repaint_after(left);
             }
+            let top = ui.cursor().top();
             self.filters(ui);
+            let bottom = ui.cursor().top();
+            if bottom > top {
+                self.mark(guide::Mark::Filters, Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom));
+            }
             // At the same time as those of keys, before the box for a new name takes the focus.
             if let Some(action) = self.pending.take() {
                 let ctx = ui.ctx().clone();
@@ -2430,6 +2462,7 @@ impl Window {
         let bottom = egui::Panel::bottom("status").show_separator_line(false).resizable(false);
         bottom.frame(around(4, 6)).show(ui, |ui| self.status_line(ui));
         egui::CentralPanel::default().frame(around(0, 0)).show(ui, |ui| {
+            self.mark(guide::Mark::List, ui.max_rect());
             if self.is_welcome() {
                 self.welcome(ui);
             } else if !self.search_is_missing(ui) {
@@ -2444,6 +2477,8 @@ impl Window {
         self.ask_to_pack(&ctx);
         self.ask_for_names(&ctx);
         self.follow_shortcut(&ctx);
+        self.show_saving(&ctx);
+        self.show_guide(&ctx);
         self.carry_on(ui);
         if self.pending.is_some() {
             ctx.request_repaint();
@@ -2565,6 +2600,11 @@ fn use_look(ctx: &egui::Context, look: Look) {
     };
     ctx.set_theme(preference);
     ctx.send_viewport_cmd(ViewportCommand::SetTheme(frame));
+}
+
+/// Where the next one at the top goes.
+fn button_at(ui: &Ui, bar: Rect) -> Rect {
+    Rect::from_center_size(pos2(ui.cursor().left() + 18.0, bar.center().y), vec2(36.0, 36.0))
 }
 
 /// Whether it was clicked.
@@ -2809,7 +2849,7 @@ fn now() -> i64 {
 struct About {
     name: String,
     folder: String,
-    /// Empty if there is none. For drives, how much is free.
+    /// Empty if it isn't known. For drives, how much is free.
     size: String,
     /// On the clock on the wall. In Home, when it was opened.
     modified: Option<i64>,
@@ -2825,7 +2865,7 @@ struct About {
 
 impl About {
     fn new(answer: &Answer, row: usize, look: &RowLook) -> Self {
-        let Row { mut name, mut folder, size, modified, is_dir, hidden } = answer.found.row(row);
+        let Row { mut name, mut folder, size, inside, modified, is_dir, hidden } = answer.found.row(row);
         let is_top = answer.found.is_top();
         let version = (size, modified);
         let mut free = None;
@@ -2840,7 +2880,7 @@ impl About {
         }
         let mut size = match (is_dir, is_top) {
             (_, true) => free.unwrap_or_default(),
-            (true, false) => "Folder".into(),
+            (true, false) => inside.map(text::size).unwrap_or_default(),
             (false, false) => text::size(size),
         };
         let mut part = None;
@@ -2856,10 +2896,11 @@ impl About {
         }
         let modified = modified.map(process::local_time);
         let mut spoken = name.clone();
+        let kind = if is_dir && !is_top { "Folder" } else { "" };
         let hidden_text = if hidden { "hidden" } else { "" };
         let inside = if folder.is_empty() { String::new() } else { format!("in {folder}") };
         let date = modified.map(text::date).unwrap_or_default();
-        for one in [&*size, &inside_it, &date, &inside, hidden_text].into_iter().filter(|one| !one.is_empty()) {
+        for one in [kind, &*size, &inside_it, &date, &inside, hidden_text].into_iter().filter(|one| !one.is_empty()) {
             spoken = format!("{spoken}, {one}");
         }
         Self { name, folder, size, modified, is_dir, hidden, is_top, spoken, version, part }
@@ -2940,9 +2981,7 @@ fn draw_row(
         line(ui, place, (columns.date.0 - 60.0, columns.size.1), size, colors.muted, true);
         return response;
     }
-    if !is_dir {
-        line(ui, place, columns.size, size, colors.muted, true);
-    }
+    line(ui, place, columns.size, size, colors.muted, true);
     let modified = modified.map(|modified| text::when(modified, look.now)).unwrap_or_default();
     line(ui, place, columns.date, modified, colors.muted, false);
     response

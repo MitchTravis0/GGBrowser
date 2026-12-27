@@ -19,6 +19,7 @@ const FIRST: u32 = 1000;
 /// Most results listed from a file. The total still counts all.
 const MOST_FROM_FILE: usize = 100_000;
 
+#[derive(Clone)]
 pub enum Source {
     /// An index of made-up names, for measuring.
     File(PathBuf),
@@ -101,6 +102,11 @@ impl Wanted {
         !self.text.trim().is_empty()
     }
 
+    /// Whether both look for the same, in whatever order they list it.
+    pub fn is_same_search(&self, other: &Self) -> bool {
+        self.place == other.place && self.text.trim() == other.text.trim() && self.filter == other.filter
+    }
+
     pub fn is_space(&self) -> bool {
         self.space && !self.is_search()
     }
@@ -163,6 +169,8 @@ pub struct Row {
     pub name: String,
     pub folder: String,
     pub size: u64,
+    /// Everything in a folder, where the list shows that.
+    pub inside: Option<u64>,
     pub modified: Option<i64>,
     pub is_dir: bool,
     pub hidden: bool,
@@ -205,6 +213,7 @@ impl Found {
                         .map(|parent| text(&index.path(parent, std::path::MAIN_SEPARATOR as u8)))
                         .unwrap_or_default(),
                     size: index.size(id),
+                    inside: None,
                     modified: Some(index.modified(id)),
                     is_dir: index.is_dir(id),
                     hidden: false,
@@ -221,15 +230,24 @@ impl Found {
                     name: text(name),
                     folder: text(folder),
                     size: item.size,
+                    inside: None,
                     modified: Some(item.modified),
                     is_dir: item.is_dir,
                     hidden: false,
                 }
             }
             Self::InFolder(_, entries) => {
-                let Entry { name, size, modified, is_dir, hidden, .. } = &entries[row];
+                let Entry { name, size, inside, modified, is_dir, hidden, .. } = &entries[row];
                 let (name, folder) = (name.to_string_lossy().into_owned(), String::new());
-                Row { name, folder, size: *size, modified: *modified, is_dir: *is_dir, hidden: *hidden }
+                Row {
+                    name,
+                    folder,
+                    size: *size,
+                    inside: *inside,
+                    modified: *modified,
+                    is_dir: *is_dir,
+                    hidden: *hidden,
+                }
             }
             Self::InSpace(space) => {
                 let share = space.row(row);
@@ -238,6 +256,7 @@ impl Found {
                     folder: String::new(),
                     // That of the file itself, which is checked before it is deleted.
                     size: if share.is_dir { 0 } else { share.size },
+                    inside: None,
                     modified: Some(share.modified),
                     is_dir: share.is_dir,
                     hidden: false,

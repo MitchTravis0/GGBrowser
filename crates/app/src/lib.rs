@@ -39,6 +39,7 @@ pub mod settings;
 pub mod setup;
 pub mod shortcut;
 pub mod space;
+mod sums;
 mod text;
 mod theme;
 pub mod trash;

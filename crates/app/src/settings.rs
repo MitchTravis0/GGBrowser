@@ -1,12 +1,16 @@
-//! What the user chose and expects to find again: the look, and pinned folders.
+//! What the user chose and expects to find again: the look, pinned folders, and saved searches.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 use std::{fs, io};
 
+use ggb_core::{By, Order};
+
+use crate::icons::Icon;
 use crate::rename::moved;
-use crate::unfinished::{from_hex, hex};
+use crate::search::{Filter, Wanted};
+use crate::unfinished::{bytes_of, from_hex, hex};
 use crate::updates::Version;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -25,6 +29,7 @@ const RECENT: usize = 12;
 struct Kept {
     look: Look,
     pins: Vec<PathBuf>,
+    searches: Vec<Saved>,
     is_grid: bool,
     is_heat: bool,
     no_preview: bool,
@@ -42,8 +47,20 @@ struct Kept {
     other: Vec<String>,
 }
 
+/// A search with the name that the user gave it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Saved {
+    pub name: String,
+    pub wanted: Wanted,
+}
+
 #[derive(Clone, Debug)]
 pub enum Edit {
+    /// Also gives one that is there already another name or order.
+    Save(Saved),
+    Forget(Wanted),
+    SearchUp(Wanted),
+    SearchDown(Wanted),
     Look(Look),
     Pin(PathBuf),
     Unpin(PathBuf),
@@ -68,11 +85,79 @@ fn read_opened(text: &str) -> Option<(PathBuf, i64)> {
     Some((from_hex(path)?, time.parse().ok()?))
 }
 
+/// How each kind is called in the file, which stays the same in all versions.
+const KINDS: [(&str, Icon); 7] = [
+    ("document", Icon::Document),
+    ("picture", Icon::Picture),
+    ("video", Icon::Video),
+    ("sound", Icon::Sound),
+    ("code", Icon::Code),
+    ("archive", Icon::Archive),
+    ("program", Icon::Program),
+];
+const ORDERS: [(&str, By); 4] =
+    [("best", By::Best), ("name", By::Name), ("size", By::Size), ("modified", By::Modified)];
+
+/// Its parts are name, text, kind, days, size, order, direction and folder. After that comes the name again, for people.
+fn read_search(text: &str) -> Option<Saved> {
+    fn some<T>(part: &str, read: impl Fn(&str) -> Option<T>) -> Option<Option<T>> {
+        if part == "-" { Some(None) } else { read(part).map(Some) }
+    }
+    let mut parts = text.split(' ');
+    let mut next = || parts.next();
+    let words = |part: &str| String::from_utf8(bytes_of(part)?).ok();
+    let (name, text) = (words(next()?)?, words(next()?)?);
+    let filter = Filter {
+        kind: some(next()?, |part| KINDS.iter().find(|(name, _)| *name == part).map(|(_, kind)| *kind))?,
+        days: some(next()?, |part| part.parse().ok())?,
+        size: some(next()?, |part| part.parse().ok())?,
+    };
+    let by = next()?;
+    let by = ORDERS.iter().find(|(name, _)| *name == by)?.1;
+    let is_down = match next()? {
+        "down" => true,
+        "up" => false,
+        _ => return None,
+    };
+    let place = some(next()?, from_hex)?;
+    let wanted = Wanted { place, text, order: Order::new(by, is_down), filter, space: false };
+    (!name.is_empty() && wanted.is_search()).then_some(Saved { name, wanted })
+}
+
+fn write_search(Saved { name, wanted }: &Saved) -> String {
+    let Wanted { place, text, order, filter, .. } = wanted;
+    let words = |text: &str| hex(Path::new(text));
+    let kind = filter.kind.and_then(|kind| KINDS.iter().find(|(_, one)| *one == kind)).map_or("-", |(name, _)| *name);
+    let number = |number: Option<u64>| number.map_or("-".into(), |number| number.to_string());
+    let by = ORDERS.iter().find(|(_, by)| *by == order.by).map_or("best", |(name, _)| *name);
+    let direction = if order.is_down { "down" } else { "up" };
+    let place = place.as_deref().map_or("-".into(), hex);
+    let (days, size) = (number(filter.days.map(u64::from)), number(filter.size));
+    let readable = name.replace(['\n', '\r'], " ");
+    format!("search {} {} {kind} {days} {size} {by} {direction} {place} {readable}\n", words(name), words(text))
+}
+
 impl Kept {
     fn apply(&mut self, edit: &Edit) {
         let at = |pins: &[PathBuf], path: &Path| pins.iter().position(|pin| pin == path);
+        let of = |all: &[Saved], wanted: &Wanted| all.iter().position(|one| one.wanted.is_same_search(wanted));
         match edit {
             Edit::Look(look) => self.look = *look,
+            Edit::Save(saved) => match of(&self.searches, &saved.wanted) {
+                Some(at) => self.searches[at] = saved.clone(),
+                None => self.searches.push(saved.clone()),
+            },
+            Edit::Forget(wanted) => self.searches.retain(|one| !one.wanted.is_same_search(wanted)),
+            Edit::SearchUp(wanted) => {
+                if let Some(at @ 1..) = of(&self.searches, wanted) {
+                    self.searches.swap(at, at - 1);
+                }
+            }
+            Edit::SearchDown(wanted) => {
+                if let Some(at) = of(&self.searches, wanted).filter(|at| at + 1 < self.searches.len()) {
+                    self.searches.swap(at, at + 1);
+                }
+            }
             Edit::Pin(path) if at(&self.pins, path).is_none() => self.pins.push(path.clone()),
             Edit::Pin(_) => {}
             Edit::Unpin(path) => self.pins.retain(|pin| pin != path),
@@ -100,7 +185,9 @@ impl Kept {
                 }
             }
             Edit::Moved(from, to) => {
-                for pin in self.pins.iter_mut().chain(self.recent.iter_mut().map(|(path, _)| path)) {
+                let places = self.searches.iter_mut().filter_map(|one| one.wanted.place.as_mut());
+                let recent = self.recent.iter_mut().map(|(path, _)| path);
+                for pin in self.pins.iter_mut().chain(recent).chain(places) {
                     *pin = moved(pin, from, to).unwrap_or_else(|| std::mem::take(pin));
                 }
             }
@@ -126,6 +213,7 @@ impl Kept {
                 Some(("preview", "on")) => kept.no_preview = false,
                 Some(("preview", "off")) => kept.no_preview = true,
                 Some(("opened", rest)) if let Some(opened) = read_opened(rest) => kept.recent.push(opened),
+                Some(("search", rest)) if let Some(saved) = read_search(rest) => kept.searches.push(saved),
                 // The readable path after it is only for people.
                 Some(("pin", rest)) if let Some(path) = from_hex(rest.split(' ').next().unwrap_or_default()) => {
                     kept.pins.push(path);
@@ -165,6 +253,7 @@ impl Kept {
             let readable = pin.to_string_lossy().replace(['\n', '\r'], " ");
             text += &format!("pin {} {readable}\n", hex(pin));
         }
+        self.searches.iter().for_each(|saved| text += &write_search(saved));
         for (path, time) in &self.recent {
             text += &format!("opened {time} {}\n", hex(path));
         }
@@ -227,6 +316,15 @@ impl Settings {
 
     pub fn pins(&self) -> &[PathBuf] {
         &self.kept.pins
+    }
+
+    pub fn searches(&self) -> &[Saved] {
+        &self.kept.searches
+    }
+
+    /// The saved one that looks for the same.
+    pub fn saved(&self, wanted: &Wanted) -> Option<&Saved> {
+        self.kept.searches.iter().find(|one| one.wanted.is_same_search(wanted))
     }
 
     pub fn is_grid(&self) -> bool {
@@ -350,6 +448,48 @@ mod tests {
         assert_eq!(Settings::open(Some(file.clone())).pins(), [a, folder.join("new")]);
         assert!(fs::read_to_string(&file).unwrap().ends_with("tabs 3\n"));
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+
+        {
+            // Neither the names nor the texts can break the lines.
+            let search = |name: &str, text: &str, filter| Saved {
+                name: name.into(),
+                wanted: Wanted { text: text.into(), filter, ..Wanted::default() },
+            };
+            let all = Filter { kind: Some(Icon::Video), days: Some(7), size: Some(1 << 30) };
+            let mut one = search("ä \n look dark", "\"a b\" -c:", all);
+            let (old, new) = (folder.join("x y"), folder.join("z"));
+            one.wanted.place = Some(old.join("in it"));
+            let two = search("C:", "C:", Filter::default());
+            let open = || Settings::open(Some(file.clone()));
+            let mut settings = open();
+            [&one, &two].into_iter().for_each(|saved| settings.edit(Edit::Save(saved.clone())));
+            drop(settings);
+            assert_eq!(open().searches(), [one.clone(), two.clone()]);
+            // The same search in another order is still that one.
+            let mut other = Saved { name: "other".into(), ..one.clone() };
+            other.wanted.order = Order::new(By::Size, true);
+            let mut settings = open();
+            settings.edit(Edit::Save(other.clone()));
+            settings.edit(Edit::SearchDown(one.wanted.clone()));
+            settings.edit(Edit::SearchDown(one.wanted.clone()));
+            settings.edit(Edit::Moved(old, new.clone()));
+            other.wanted.place = Some(new.join("in it"));
+            drop(settings);
+            assert_eq!(open().searches(), [two.clone(), other.clone()]);
+            assert_eq!(open().saved(&other.wanted), Some(&other));
+            assert_eq!(open().saved(&one.wanted), None);
+            let mut settings = open();
+            settings.edit(Edit::SearchUp(other.wanted.clone()));
+            settings.edit(Edit::Forget(two.wanted));
+            drop(settings);
+            assert_eq!(open().searches(), [other]);
+            // One from a newer version isn't lost.
+            let line = "search 61 62 hologram - - best up - a\n";
+            fs::write(&file, fs::read_to_string(&file).unwrap() + line).unwrap();
+            open().edit(Edit::Heat(false));
+            assert_eq!(open().searches().len(), 1);
+            assert!(fs::read_to_string(&file).unwrap().ends_with(line));
+        }
 
         // What can't be read stays as it is.
         fs::write(&file, b"look dark\n\xFF\xFE").unwrap();

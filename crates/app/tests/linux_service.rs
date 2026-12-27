@@ -3,8 +3,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ggb_app::folder::Browser;
 use ggb_app::search::{Answer, Searcher, Source, Wanted};
 use ggb_service::{Service, Settings};
 
@@ -47,7 +49,7 @@ fn finds_real_files() {
     assert_eq!(searcher.is_missing(), Some(true));
 
     let service = Service::start(Settings {
-        pipe: socket,
+        pipe: socket.clone(),
         data: folder.join("data"),
         drives: vec![(drive.to_str().unwrap().into(), ())],
         log: Box::new(|line| println!("  service: {line}")),
@@ -72,11 +74,26 @@ fn finds_real_files() {
     fs::create_dir(drive.join("inner")).unwrap();
     fs::write(drive.join("inner/apptest again"), "x").unwrap();
 
+    // The list of a folder has the sizes of those in it, also through a link.
+    fs::create_dir(drive.join("inner/sub")).unwrap();
+    fs::write(drive.join("inner/sub/some"), vec![1; 5000]).unwrap();
+    let browser = Browser::with(Arc::default(), Some(Source::Service(socket)), || {});
+    browser.open(Some(folder.join("link")));
+    let start = Instant::now();
+    while browser
+        .answer_within(Duration::from_millis(50))
+        .is_none_or(|answer| answer.found.is_empty() || answer.found.row(0).inside != Some(5000))
+    {
+        assert!(start.elapsed() < Duration::from_secs(15), "no size of a folder");
+    }
+
     // Through a link, and in a folder on a drive that the service doesn't know.
     searcher.ask(in_place(Some(&folder.join("link")), "apptest"));
-    wait(&searcher, "through a link", |answer| answer.total == 1);
+    let in_link = Some(folder.join("link"));
+    wait(&searcher, "through a link", |answer| answer.wanted.place == in_link && answer.total == 1);
     searcher.ask(in_place(Some(&drive.join("covered")), "drive"));
-    let answer = wait(&searcher, "on another drive", |answer| answer.total == 1);
+    let covered = Some(drive.join("covered"));
+    let answer = wait(&searcher, "on another drive", |answer| answer.wanted.place == covered && answer.total == 1);
     assert_eq!(answer.found.row(0).name, "on another drive");
     drop(service);
     fs::remove_dir_all(folder).unwrap();

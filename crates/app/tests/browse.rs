@@ -25,6 +25,7 @@ use ggb_app::setup::{Answer, Installer, Progress, StandIn};
 use ggb_app::trash::{self, Chosen};
 use ggb_app::unfinished::List;
 use ggb_app::updates::{self, Package, Version};
+use ggb_app::window::guide::Tab;
 use ggb_app::window::{Do, Options, ROW, Window};
 use ggb_core::{By, Entry, IndexBuilder, Order};
 
@@ -650,7 +651,9 @@ fn renaming() {
         std::thread::sleep(Duration::from_millis(30));
     }
     user.finish("“three.txt” has its old name “first.txt” again.");
-    std::thread::sleep(Duration::from_millis(50));
+    let has =
+        |window: &Window, name| window.shown().is_some_and(|answer| answer.found.row_of(&root.join(name)).is_some());
+    user.wait("the old name", |window| has(window, "first.txt") && !has(window, "three.txt"));
     user.settle();
     user.check(&root);
     assert!(root.join("first.txt").exists());
@@ -2602,6 +2605,11 @@ fn removing_search() {
     assert_eq!(user.window.status(), "Waiting for your permission");
     trial.answer(Answer::Yes);
     user.wait("search", |window| window.status() == "Search is ready");
+    user.click_text("Take the tour");
+    user.settle();
+    assert!(user.window.guide().is_some() && !user.window.is_welcome());
+    user.press(Key::Escape, NONE);
+    assert!(user.window.guide().is_none());
     choose(&mut user);
     assert_eq!(user.window.status(), "Search is set up");
     user.find_text("Remove search?");
@@ -4109,4 +4117,298 @@ fn searching_from_anywhere() {
     user.click_text("Turn off");
     user.finish("The shortcut is off.");
     assert_eq!(known.0.lock().unwrap().0.keys, None);
+}
+
+#[test]
+fn sizes_of_folders() {
+    let folder = Folder::new("sizes");
+    let root = folder.0.join("files");
+    fs::create_dir(&root).unwrap();
+    for path in ["alone", "large/deep", "large/little", "small", "unknown"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    for (path, size) in [("a file", 5000), ("small/one", 1)] {
+        fs::write(root.join(path), vec![1; size]).unwrap();
+    }
+    let known = [
+        ("a file", None, 5000, false),
+        ("small", None, 0, true),
+        ("one", Some(1), 1, false),
+        ("large", None, 0, true),
+        ("deep", Some(3), 0, true),
+        ("x", Some(4), 3 << 20, false),
+        ("little", Some(3), 0, true),
+        ("y", Some(6), 1024, false),
+        ("z", Some(3), 1024, false),
+        ("alone", None, 0, true),
+    ];
+    let index = root.with_extension("ggb");
+    fs::rename(index_of(&root, &known), &index).unwrap();
+    let mut user = User::with_source(Some(root.clone()), Source::File(index));
+    let sizes = |window: &Window| -> Vec<(String, Option<u64>)> {
+        let found = &window.shown().unwrap().found;
+        (0..found.len()).map(|row| found.row(row)).map(|row| (row.name, row.inside)).collect()
+    };
+    let expect =
+        |list: &[(&str, Option<u64>)]| -> Vec<_> { list.iter().map(|(name, size)| ((*name).into(), *size)).collect() };
+    let large = (3 << 20) + 2048;
+    let by_name =
+        expect(&[("alone", None), ("large", Some(large)), ("small", Some(1)), ("unknown", None), ("a file", None)]);
+    user.wait("the sizes", |window| sizes(window) == by_name);
+    // What is checked before deleting is still that of the folder itself.
+    user.check(&root);
+    user.find_text("3.0 MB");
+    user.press(Key::ArrowDown, NONE);
+    let (_, text) = focused(&mut user);
+    assert!(text.starts_with("alone, Folder, 20"), "{text}");
+    user.press(Key::ArrowDown, NONE);
+    let (_, text) = focused(&mut user);
+    assert!(text.starts_with("large, Folder, 3.0 MB, "), "{text}");
+
+    // The largest first, those without a size last, and folders before files as always.
+    user.press(Key::Num2, CTRL);
+    let by_size =
+        expect(&[("large", Some(large)), ("small", Some(1)), ("alone", None), ("unknown", None), ("a file", None)]);
+    user.wait("the largest first", |window| sizes(window) == by_size);
+    assert_eq!(user.selected().as_deref(), Some("large"));
+    // From then on, lists are right when they first appear.
+    let inside = expect(&[("deep", Some(3 << 20)), ("little", Some(1024))]);
+    for _ in 0..10 {
+        user.window.open(Some(root.join("large")), None);
+        user.wait("the folder in it", |window| window.shown().is_some());
+        assert_eq!(sizes(&user.window), inside);
+        user.window.open(Some(root.clone()), None);
+        user.wait("the first folder", |window| window.shown().is_some());
+        assert_eq!(sizes(&user.window), by_size);
+    }
+    // A new folder has none yet.
+    fs::create_dir(root.join("new")).unwrap();
+    user.wait("the new one", |window| sizes(window).iter().any(|one| *one == ("new".into(), None)));
+    assert_eq!(sizes(&user.window)[..2], by_size[..2]);
+    // One that is gone and comes back under a name that the index knows.
+    fs::remove_dir_all(root.join("small")).unwrap();
+    user.wait("the deletion", |window| sizes(window).iter().all(|(name, _)| name != "small"));
+    drop(user);
+
+    // Without a service nothing waits for long, and nothing is made up.
+    let mut user = User::new(Some(root.clone()));
+    user.press(Key::Num2, CTRL);
+    let start = Instant::now();
+    user.window.open(Some(root.join("large")), None);
+    user.wait("the folder", |window| window.shown().is_some());
+    assert!(start.elapsed() < Duration::from_millis(1000));
+    assert_eq!(sizes(&user.window), expect(&[("deep", None), ("little", None)]));
+}
+
+/// A folder that has none at first gets one while it is open.
+#[test]
+fn sizes_after_the_first_folder() {
+    let folder = Folder::new("sizes-later");
+    let root = folder.0.join("files");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), "").unwrap();
+    let index = root.with_extension("ggb");
+    fs::rename(index_of(&root, &[("later", None, 0, true), ("one", Some(0), 7, false)]), &index).unwrap();
+    let mut user = User::with_source(Some(root.clone()), Source::File(index));
+    fs::create_dir(root.join("later")).unwrap();
+    user.wait("its size", |window| {
+        let found = &window.shown().unwrap().found;
+        found.len() == 2 && found.row(0).inside == Some(7)
+    });
+}
+
+#[test]
+fn saved_searches() {
+    let folder = Folder::new("saved");
+    let root = folder.0.join("files");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let file = folder.0.join("settings.txt");
+    let mut user = with_settings(&root, &file);
+    // Nothing to save, which it says.
+    user.press(Key::S, CTRL);
+    assert!(user.window.saving().is_none());
+    assert!(user.window.status().contains("Search for something first"), "{}", user.window.status());
+
+    user.type_text("holiday");
+    user.frame(Vec::new());
+    user.click_text("Any kind");
+    user.click_text("Video");
+    user.click_text("Any size");
+    user.click_text("Over 1 GB");
+    user.click_text("Save search…");
+    user.frame(Vec::new());
+    assert_eq!(user.window.saving().unwrap().name, "holiday, Video, Over 1 GB");
+    // The whole name is selected, so typing replaces it. None of it goes to the search.
+    user.type_text("Films");
+    user.frame(Vec::new());
+    assert_eq!((&*user.window.saving().unwrap().name, &*user.window.text), ("Films", "holiday"));
+    user.press(Key::Enter, NONE);
+    assert!(user.window.saving().is_none());
+    user.find_text("Searches");
+    user.find_text("Saved as “Films”");
+
+    // Another one, everywhere, may not have the same name.
+    user.window.open(None, None);
+    user.settle();
+    user.type_text("size:>1g");
+    user.frame(Vec::new());
+    user.press(Key::S, CTRL);
+    user.type_text("Films");
+    user.press(Key::Enter, NONE);
+    user.find_text("Another saved search has this name.");
+    assert!(user.window.saving().is_some());
+    user.type_text(" 2");
+    user.press(Key::Enter, NONE);
+    assert!(user.window.saving().is_none(), "the keys were lost");
+
+    // A click brings all of it back, with the folder. Back leads to where one was.
+    drop(user);
+    let mut user = with_settings(&root.join("sub"), &file);
+    user.click_text("Films");
+    user.frame(Vec::new());
+    assert_eq!((user.window.place(), &*user.window.text), (Some(&*root), "holiday"));
+    user.find_text("Over 1 GB");
+    user.find_text("Video");
+    user.press(Key::ArrowLeft, ALT);
+    user.settle();
+    assert_eq!((user.window.place(), &*user.window.text), (Some(&*root.join("sub")), ""));
+    user.click_text("Films 2");
+    user.frame(Vec::new());
+    assert_eq!((user.window.place(), &*user.window.text), (None, "size:>1g"));
+    user.find_text("Any kind");
+
+    // Another name, and removing it, both without the mouse.
+    user.press(Key::S, CTRL);
+    assert_eq!(user.window.saving().unwrap().name, "Films 2");
+    user.type_text("Large");
+    user.press(Key::Enter, NONE);
+    user.find_text("Large");
+    assert!(user.see_text("Films 2").is_none());
+    user.press(Key::S, CTRL);
+    user.press(Key::Tab, NONE);
+    user.press(Key::Tab, NONE);
+    user.press(Key::Space, NONE);
+    assert!(user.window.saving().is_none());
+    user.find_text("Save search…");
+    assert!(user.see_text("Large").is_none());
+    // Escape changes nothing, not even the search.
+    user.press(Key::S, CTRL);
+    user.press(Key::Escape, NONE);
+    assert!(user.window.saving().is_none());
+    assert_eq!(user.window.text, "size:>1g");
+    drop(user);
+    let kept = fs::read_to_string(&file).unwrap();
+    assert_eq!(kept.lines().filter(|line| line.starts_with("search ")).count(), 1, "{kept}");
+}
+
+/// How many parts of the window the guide leaves bright, and whether its card is inside the window.
+fn bright(user: &mut User, size: egui::Vec2) -> usize {
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    let mut count = 0;
+    // The card gets its place in the first frame with a new size.
+    for _ in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(screen),
+            time: Some(user.start.elapsed().as_secs_f64()),
+            focused: true,
+            ..RawInput::default()
+        };
+        let output = user.ctx.run_ui(input, |ui| user.window.show(ui));
+        let is_ring = |shape: &&egui::epaint::ClippedShape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.corner_radius == egui::CornerRadius::same(2));
+        count = output.shapes.iter().filter(is_ring).count();
+        output.drop_without_applying_deltas();
+    }
+    let card = user.ctx.memory(|memory| memory.area_rect(egui::Id::unique("guide"))).unwrap();
+    assert!(screen.contains_rect(card), "{card:?} in {screen:?}");
+    count
+}
+
+#[test]
+fn the_guide() {
+    let folder = Folder::new("guide");
+    let root = folder.0.clone();
+    make(&root);
+    let mut user = User::new(Some(root.clone()));
+    assert!(buttons(&mut user).contains("Tour and keyboard shortcuts"));
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::F1, NONE);
+    let at = |user: &User| user.window.guide().map(|guide| (guide.tab, guide.step));
+    assert_eq!(at(&user), Some((Tab::Tour, 0)));
+    // The window behind it does nothing now.
+    user.type_text("x");
+    user.press(Key::Delete, NONE);
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::A, CTRL);
+    assert_eq!((&*user.window.text, user.all_selected()), ("", vec!["a".to_owned()]));
+
+    // From the first step to the last with Enter alone, and each shows something in the window.
+    for step in 0..9 {
+        assert_eq!(at(&user), Some((Tab::Tour, step)));
+        user.find_text(&format!("{} of 9", step + 1));
+        // Wide enough for all the buttons at the top.
+        assert!(bright(&mut user, vec2(1400.0, 800.0)) > 0, "step {step} shows nothing");
+        bright(&mut user, vec2(420.0, 330.0));
+        user.frame(Vec::new());
+        assert_eq!(focused(&mut user).1, if step < 8 { "Next" } else { "Done" });
+        if step == 4 {
+            user.press(Key::ArrowLeft, NONE);
+            assert_eq!(at(&user), Some((Tab::Tour, 3)));
+            user.press(Key::ArrowRight, NONE);
+        }
+        user.press(Key::Enter, NONE);
+    }
+    assert_eq!(at(&user), None);
+    assert!(root.join("a").exists());
+    // The keys are back where they were.
+    user.type_text("hello");
+    user.frame(Vec::new());
+    assert_eq!(user.window.text, "hello");
+
+    // All keys, with a box to search in them. Neither that text nor Escape reaches the search.
+    user.press(Key::F1, NONE);
+    user.click_text("Archives");
+    assert_eq!(at(&user), Some((Tab::Tour, 7)));
+    user.click_text("Keyboard shortcuts");
+    user.frame(Vec::new());
+    assert_eq!(at(&user).unwrap().0, Tab::Keys);
+    user.find_text("Start searching, without clicking anywhere");
+    assert_eq!(bright(&mut user, vec2(1100.0, 700.0)), 0);
+    user.type_text("undo");
+    user.find_text("Z");
+    assert!(user.see_text("Rename").is_none());
+    user.type_text(" nothing like it");
+    user.find_text("No key for that");
+    user.press(Key::Escape, NONE);
+    assert_eq!((at(&user), &*user.window.text), (None, "hello"));
+
+    // The key that opens it closes it too, but not by being held.
+    let key = |pressed| Event::Key { key: Key::F1, physical_key: None, pressed, repeat: false, modifiers: NONE };
+    for _ in 0..3 {
+        user.frame(vec![key(true)]);
+        assert!(at(&user).is_some());
+    }
+    user.frame(vec![key(false)]);
+    user.press(Key::F1, NONE);
+    assert!(at(&user).is_none());
+}
+
+/// With the arrow keys, down to the last line.
+#[test]
+fn scrolling_the_keys() {
+    let folder = Folder::new("guide-keys");
+    let mut user = User::new(Some(folder.0.clone()));
+    user.press(Key::F1, NONE);
+    user.click_text("Keyboard shortcuts");
+    user.frame(Vec::new());
+    let last = "All actions, with a box to search in them";
+    let is_visible = |user: &mut User| user.see_text(last).is_some_and(|at| at.y < 560.0);
+    assert!(!is_visible(&mut user));
+    for _ in 0..8 {
+        user.press(Key::PageDown, NONE);
+    }
+    let start = Instant::now();
+    while !is_visible(&mut user) {
+        assert!(start.elapsed() < Duration::from_secs(2), "it is at {:?}", user.see_text(last));
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

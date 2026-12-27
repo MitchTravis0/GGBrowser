@@ -202,10 +202,12 @@ pub(crate) fn hex(path: &Path) -> String {
 }
 
 pub(crate) fn from_hex(text: &str) -> Option<PathBuf> {
-    let digits = text.as_bytes().chunks(2);
-    let bytes: Option<Vec<u8>> =
-        digits.map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()).collect();
-    Some(path_of(&bytes?))
+    Some(path_of(&bytes_of(text)?))
+}
+
+pub(crate) fn bytes_of(hex: &str) -> Option<Vec<u8>> {
+    let digits = hex.as_bytes().chunks(2);
+    digits.map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()).collect()
 }
 
 /// Size and date, as exactly as the system tells it.

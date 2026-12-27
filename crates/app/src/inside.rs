@@ -124,6 +124,7 @@ fn folders(items: Vec<Item>) -> (HashMap<PathBuf, Vec<Entry>>, bool) {
         name: name.to_owned(),
         path: None,
         size,
+        inside: None,
         modified,
         is_dir,
     };

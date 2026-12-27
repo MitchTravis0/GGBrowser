@@ -43,6 +43,7 @@ pub enum Do {
     Preview,
     Space,
     Largest,
+    SaveSearch,
     Heat,
     SelectAll,
     SortName,
@@ -57,9 +58,10 @@ pub enum Do {
     UpdatesOn,
     UpdatesOff,
     Shortcut,
+    Help,
 }
 
-const ALL: [(Do, &str, &str); 52] = [
+const ALL: [(Do, &str, &str); 54] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenOutside, "Open with its usual program", ""),
     (Do::OpenWith, "Open with…", ""),
@@ -98,6 +100,7 @@ const ALL: [(Do, &str, &str); 52] = [
     (Do::Preview, "Preview, on or off", "Ctrl+P"),
     (Do::Space, "Show what takes space, or the files", "F7"),
     (Do::Largest, "Find the largest files here", ""),
+    (Do::SaveSearch, "Save, rename or remove this search…", "Ctrl+S"),
     (Do::Heat, "Color the map by file size, or by type", ""),
     (Do::SelectAll, "Select everything", "Ctrl+A"),
     (Do::SortName, "Sort by name", "Ctrl+1"),
@@ -112,6 +115,7 @@ const ALL: [(Do, &str, &str); 52] = [
     (Do::UpdatesOn, "Turn on automatic update checks", ""),
     (Do::UpdatesOff, "Turn off automatic update checks", ""),
     (Do::Shortcut, "Search from anywhere…", ""),
+    (Do::Help, "Tour and keyboard shortcuts", "F1"),
 ];
 
 /// The menu of a file, in groups.
@@ -134,7 +138,7 @@ const EMPTY_MENU: [&[Do]; 4] = [
 ];
 
 /// Those that work everywhere, with their keys.
-const KEYS: [(Modifiers, Key, Do); 13] = [
+const KEYS: [(Modifiers, Key, Do); 15] = [
     (Modifiers::ALT, Key::Enter, Do::Properties),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Do::CopyPath),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N, Do::NewFolder),
@@ -143,11 +147,13 @@ const KEYS: [(Modifiers, Key, Do); 13] = [
     (Modifiers::COMMAND, Key::Tab, Do::NextTab),
     (Modifiers::COMMAND, Key::G, Do::Grid),
     (Modifiers::COMMAND, Key::P, Do::Preview),
+    (Modifiers::NONE, Key::F1, Do::Help),
     (Modifiers::NONE, Key::F4, Do::Split),
     (Modifiers::NONE, Key::F5, Do::Refresh),
     (Modifiers::NONE, Key::F6, Do::OtherSide),
     (Modifiers::NONE, Key::F7, Do::Space),
     (Modifiers::COMMAND, Key::D, Do::Pin),
+    (Modifiers::COMMAND, Key::S, Do::SaveSearch),
 ];
 
 /// The open list of actions.
@@ -157,7 +163,13 @@ pub(super) struct Finder {
     at: usize,
 }
 
-fn about(action: Do) -> (&'static str, &'static str) {
+/// The keys of all actions that have some, with the name of the action.
+#[cfg(test)]
+pub(super) fn with_keys() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ALL.iter().filter(|(.., key)| !key.is_empty()).map(|(_, name, key)| (*key, *name))
+}
+
+pub(super) fn about(action: Do) -> (&'static str, &'static str) {
     ALL.iter().find(|(one, ..)| *one == action).map_or(("", ""), |(_, name, key)| (name, key))
 }
 
@@ -199,6 +211,7 @@ impl Window {
             Do::Up => self.place.is_some(),
             Do::Pin => self.place.is_some() && !is_inside,
             Do::Space => !is_inside,
+            Do::SaveSearch => self.asked.is_search(),
             Do::CloseTab | Do::NextTab => self.tabs.len() > 1,
             Do::OtherSide => self.other.is_some(),
             Do::SelectAll => !self.is_welcome() && self.shown().is_some_and(|answer| !answer.found.is_empty()),
@@ -219,6 +232,7 @@ impl Window {
             | Do::Largest
             | Do::Heat
             | Do::Look
+            | Do::Help
             | Do::Bin => true,
         }
     }
@@ -240,6 +254,7 @@ impl Window {
             {
                 Some("This doesn't work in an archive. Extract it first.")
             }
+            Do::SaveSearch if !self.asked.is_search() => Some("Search for something first. Then you can save it."),
             Do::CopyAcross | Do::MoveAcross if self.is_other_inside() => {
                 Some("Files can't be added to an archive yet.")
             }
@@ -313,6 +328,7 @@ impl Window {
             Do::Preview => self.settings.edit(Edit::Preview(!self.settings.has_preview())),
             Do::Space => self.change_space(),
             Do::Largest => self.find_largest(),
+            Do::SaveSearch => self.save_search(self.asked.clone()),
             Do::Heat => self.settings.edit(Edit::Heat(!self.settings.is_heat())),
             Do::SelectAll => {
                 let count = self.shown().map_or(0, |answer| answer.found.len());
@@ -333,6 +349,7 @@ impl Window {
             Do::UpdatesOn => self.update_by_itself(true, ctx),
             Do::UpdatesOff => self.update_by_itself(false, ctx),
             Do::Shortcut => self.ask_for_shortcut(),
+            Do::Help => self.open_guide(),
             Do::ForgetOpened => {
                 self.settings.edit(Edit::ForgetOpened);
                 self.hint = Some("Forgot the recently opened files.".into());
@@ -355,6 +372,9 @@ impl Window {
         } else if let (Some(pattern), Some(question)) = (name.strip_prefix("rename to "), &mut self.renaming) {
             (question.way, question.pattern) = (renaming::Way::Pattern, pattern.into());
             question.look();
+        } else if let Some(page) = name.strip_prefix("guide ") {
+            self.open_guide();
+            self.guide = self.guide.take().map(|guide| guide.at(page.parse().ok()));
         } else if name == "All actions" {
             self.finder = Some(Finder::default());
         } else if let Some((action, ..)) = ALL.iter().find(|(_, one, _)| *one == name) {

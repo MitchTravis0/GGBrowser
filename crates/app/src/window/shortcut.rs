@@ -242,8 +242,8 @@ impl Window {
 }
 
 /// Returns whether it is to be closed.
-fn in_a_box(ctx: &egui::Context, title: &str, content: impl FnOnce(&mut Ui)) -> bool {
-    let modal = egui::Modal::new(Id::unique("shortcut")).frame(theme::question(ctx)).show(ctx, |ui| {
+pub(super) fn in_a_box(ctx: &egui::Context, title: &str, content: impl FnOnce(&mut Ui)) -> bool {
+    let modal = egui::Modal::new(Id::unique(("box", title))).frame(theme::question(ctx)).show(ctx, |ui| {
         ui.set_width(440.0);
         let id = ui.unique_id();
         ui.ctx().accesskit_node_builder(id, |node| {

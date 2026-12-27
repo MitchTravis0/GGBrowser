@@ -149,7 +149,7 @@ impl Window {
             pos2(space.center().x - width / 2.0, space.top() + (space.height() * 0.16).min(120.0)),
             vec2(width, space.height()),
         );
-        let (mut start, mut close, mut answer) = (false, false, None);
+        let (mut start, mut close, mut tour, mut answer) = (false, false, false, None);
         ui.scope_builder(egui::UiBuilder::new().max_rect(place.intersect(space)).id_salt("welcome"), |ui| {
             ScrollArea::vertical().id_salt("welcome").auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 14.0;
@@ -274,7 +274,10 @@ impl Window {
                                 13.0,
                             );
                         }
-                        close = ui.horizontal(|ui| main_button(ui, "Start browsing")).inner;
+                        ui.horizontal_wrapped(|ui| {
+                            close = main_button(ui, "Start browsing");
+                            tour = other_button(ui, "Take the tour");
+                        });
                     }
                 }
                 if self.trial.is_some() {
@@ -289,6 +292,10 @@ impl Window {
         if start && let Some(setup) = &mut self.setup {
             setup.start(Owner::this_window(), &ctx);
         }
+        if tour {
+            self.pending = Some(Do::Help);
+        }
+        close |= tour;
         if close {
             self.is_setting_up = false;
             // A trial must not decide what the user sees later.

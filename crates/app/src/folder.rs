@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use ggb_core::{By, Order, fold_char, natural};
 
 use crate::inside::{self, Archives, Contents};
-use crate::search::{Answer, Found, Wanted, until_refresh};
+use crate::search::{Answer, Found, Source, Wanted, until_refresh};
+use crate::sums::{self, Adder, Sizes};
 
 /// What is above all folders: the list of drives.
 pub const TOP: &str = "Home";
@@ -22,6 +23,8 @@ pub struct Entry {
     /// Where it leads. Only for drives, because otherwise it is the folder with the name.
     pub path: Option<PathBuf>,
     pub size: u64,
+    /// Everything in a folder, if that is known.
+    pub inside: Option<u64>,
     pub modified: Option<i64>,
     /// Something that can be opened as a folder, so also a link to one.
     pub is_dir: bool,
@@ -36,12 +39,20 @@ struct Listing {
     inside: Option<Arc<Contents>>,
 }
 
+/// How long a new list that is sorted by size waits for the sizes of its folders, so that it doesn't change at once.
+const WAIT: Duration = Duration::from_millis(150);
+
 struct State {
     /// Goes up with each folder that is opened. Threads for older ones end.
     visit: u64,
     in_front: bool,
     order: Order,
     new: Option<Answer>,
+    /// The open folder and how much is in it, if it has folders to add up.
+    to_add: Option<(PathBuf, usize)>,
+    /// The answer, which is empty if there was none.
+    sizes: Option<Arc<Sizes>>,
+    is_over: bool,
 }
 
 struct Shared {
@@ -51,6 +62,7 @@ struct Shared {
     arrived: Condvar,
     ready: Box<dyn Fn() + Send + Sync>,
     archives: Arc<Archives>,
+    has_adder: bool,
 }
 
 pub struct Browser(Arc<Shared>);
@@ -58,18 +70,33 @@ pub struct Browser(Arc<Shared>);
 impl Browser {
     /// `ready` is called from another thread whenever there is something new.
     pub fn new(ready: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::with(Arc::default(), ready)
+        Self::with(Arc::default(), None, ready)
     }
 
-    /// Shares what is known about archives.
-    pub(crate) fn with(archives: Arc<Archives>, ready: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Shared {
-            state: Mutex::new(State { visit: 0, in_front: true, order: Order::default(), new: None }),
+    /// The same, with the sizes of folders from this source. Shares what is known about archives.
+    pub fn with(archives: Arc<Archives>, sizes: Option<Source>, ready: impl Fn() + Send + Sync + 'static) -> Self {
+        let state = State {
+            visit: 0,
+            in_front: true,
+            order: Order::default(),
+            new: None,
+            to_add: None,
+            sizes: None,
+            is_over: false,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
             changed: Condvar::new(),
             arrived: Condvar::new(),
             ready: Box::new(ready),
             archives,
-        }))
+            has_adder: sizes.is_some(),
+        });
+        if let Some(source) = sizes {
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.add_up(Adder::new(source)));
+        }
+        Self(shared)
     }
 
     /// Lists this folder from now on, or the drives.
@@ -84,7 +111,7 @@ impl Browser {
     fn leave(&self) -> u64 {
         let mut state = self.0.lock();
         state.visit += 1;
-        state.new = None;
+        (state.new, state.to_add, state.sizes) = (None, None, None);
         self.0.changed.notify_all();
         state.visit
     }
@@ -118,6 +145,8 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         self.leave();
+        self.0.lock().is_over = true;
+        self.0.changed.notify_all();
     }
 }
 
@@ -131,16 +160,19 @@ impl Shared {
     /// Windows could also tell about changes, but that needs the folder to be kept open, and then nobody
     /// can rename the folders above it.
     fn follow(&self, visit: u64, place: Option<PathBuf>) {
-        let mut shown: Option<(Arc<Vec<Entry>>, Option<String>, Order)> = None;
+        let mut shown: Option<Shown> = None;
         let mut inside: Option<Arc<Contents>> = None;
         let mut start = Instant::now();
         let mut time = Duration::ZERO;
         loop {
-            let order = self.lock().order;
+            let (order, mut sizes) = {
+                let state = self.lock();
+                (state.order, state.sizes.clone())
+            };
             let listing = match &shown {
-                // Only the order has changed, so there is no need to wait for the drive.
-                Some((entries, error, old)) if *old != order => {
-                    Listing { entries: entries.to_vec(), error: error.clone(), inside: inside.clone() }
+                // Only the order or the sizes have changed, so there is no need to wait for the drive.
+                Some(old) if old.order != order || !is_same(&old.sizes, &sizes) => {
+                    Listing { entries: old.entries.to_vec(), error: old.error.clone(), inside: inside.clone() }
                 }
                 _ => {
                     start = Instant::now();
@@ -157,23 +189,28 @@ impl Shared {
             };
             let Listing { mut entries, error, inside: now } = listing;
             // An archive can have a million files, and nothing in it changes.
-            let is_same = inside.as_ref().zip(now.as_ref()).is_some_and(|(old, now)| Arc::ptr_eq(old, now))
-                && shown.as_ref().is_some_and(|(.., before)| *before == order);
+            let is_unchanged = inside.as_ref().zip(now.as_ref()).is_some_and(|(old, now)| Arc::ptr_eq(old, now))
+                && shown.as_ref().is_some_and(|old| old.order == order);
             inside = now;
-            if !is_same {
+            if self.has_adder && inside.is_none() {
+                match self.sizes_for(visit, &place, &entries, order, shown.is_none()) {
+                    Some(new) => sizes = new,
+                    None => return,
+                }
+                fill(&mut entries, sizes.as_deref());
+            }
+            if !is_unchanged {
                 sort(&mut entries, order);
             }
-            let is_new = !is_same
-                && shown
-                    .as_ref()
-                    .is_none_or(|(old, problem, before)| **old != entries || *problem != error || *before != order);
+            let is_new = !is_unchanged
+                && shown.as_ref().is_none_or(|old| *old.entries != entries || old.error != error || old.order != order);
             let mut state = self.lock();
             if state.visit != visit {
                 return;
             }
             if is_new {
                 let entries = Arc::new(entries);
-                shown = Some((entries.clone(), error.clone(), order));
+                shown = Some(Shown { entries: entries.clone(), error: error.clone(), order, sizes: sizes.clone() });
                 state.new = Some(Answer {
                     wanted: Wanted { place: place.clone(), text: String::new(), order, ..Wanted::default() },
                     total: entries.len() as u64,
@@ -187,9 +224,11 @@ impl Shared {
                 drop(state);
                 (self.ready)();
                 state = self.lock();
+            } else if let Some(shown) = &mut shown {
+                shown.sizes = sizes.clone();
             }
             let pause = until_next(time);
-            while state.visit == visit && state.order == order {
+            while state.visit == visit && state.order == order && is_same(&state.sizes, &sizes) {
                 let left = pause.saturating_sub(start.elapsed());
                 state = if !state.in_front {
                     self.changed.wait(state).expect("listing never holds the lock while it can fail")
@@ -207,7 +246,97 @@ impl Shared {
     }
 }
 
+/// What the window has now.
+struct Shown {
+    entries: Arc<Vec<Entry>>,
+    error: Option<String>,
+    order: Order,
+    sizes: Option<Arc<Sizes>>,
+}
+
+fn is_same(old: &Option<Arc<Sizes>>, new: &Option<Arc<Sizes>>) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+        (old, new) => old.is_none() && new.is_none(),
+    }
+}
+
+fn fill(entries: &mut [Entry], sizes: Option<&Sizes>) {
+    for entry in entries.iter_mut().filter(|entry| entry.is_dir) {
+        entry.inside = sizes.and_then(|sizes| sizes.get(&entry.name).copied());
+    }
+}
+
 impl Shared {
+    /// Has the folders in this list added up, and returns what is known about them. `None` if another folder was
+    /// opened meanwhile.
+    fn sizes_for(
+        &self,
+        visit: u64,
+        place: &Option<PathBuf>,
+        entries: &[Entry],
+        order: Order,
+        is_first: bool,
+    ) -> Option<Option<Arc<Sizes>>> {
+        let to_add = place.clone().filter(|_| entries.iter().any(|entry| entry.is_dir));
+        let mut state = self.lock();
+        if state.visit != visit {
+            return None;
+        }
+        let is_new = state.to_add.is_none() && to_add.is_some();
+        state.to_add = to_add.map(|place| (place, entries.len()));
+        if is_new {
+            self.changed.notify_all();
+            if is_first && order.by == By::Size {
+                let waited =
+                    self.changed.wait_timeout_while(state, WAIT, |state| state.visit == visit && state.sizes.is_none());
+                state = waited.expect("listing never holds the lock while it can fail").0;
+            }
+        }
+        (state.visit == visit).then(|| state.sizes.clone())
+    }
+
+    /// Adds up what is in the open folder again and again, as long as the window is in front.
+    fn add_up(&self, mut adder: Adder) {
+        let mut last: Option<(u64, Instant, Duration)> = None;
+        loop {
+            let mut state = self.lock();
+            let (visit, place, count) = loop {
+                if state.is_over {
+                    return;
+                }
+                let left = last
+                    .filter(|(visit, ..)| *visit == state.visit)
+                    .map_or(Duration::ZERO, |(_, start, pause)| pause.saturating_sub(start.elapsed()));
+                state = match &state.to_add {
+                    Some((place, count)) if state.in_front && left.is_zero() => {
+                        break (state.visit, place.clone(), *count);
+                    }
+                    Some(_) if state.in_front => {
+                        let waited = self.changed.wait_timeout(state, left);
+                        waited.expect("listing never holds the lock while it can fail").0
+                    }
+                    _ => {
+                        adder.rest();
+                        self.changed.wait(state).expect("listing never holds the lock while it can fail")
+                    }
+                };
+            };
+            drop(state);
+            let start = Instant::now();
+            let result = adder.add_up(&place, count);
+            let pause = if result.is_ok() { sums::until_next(start.elapsed()) } else { sums::RETRY };
+            last = Some((visit, Instant::now(), pause));
+            // Old numbers could be wrong by now, so there are rather none.
+            let sizes = result.unwrap_or_default();
+            let mut state = self.lock();
+            if state.visit == visit && state.sizes.as_deref() != Some(&sizes) {
+                state.sizes = Some(Arc::new(sizes));
+                self.changed.notify_all();
+            }
+        }
+    }
+
     /// `None` if another folder was opened meanwhile.
     fn list(&self, visit: u64, place: &Path) -> Option<Listing> {
         let listing = list(place);
@@ -255,6 +384,7 @@ fn describe(entry: &fs::DirEntry) -> Option<Entry> {
         name,
         path: None,
         size: if is_dir { 0 } else { data.len() },
+        inside: None,
         modified: data.modified().ok().map(seconds),
         is_dir,
     })
@@ -279,7 +409,7 @@ fn sort(entries: &mut Vec<Entry>, order: Order) {
         let names = natural(a.as_bytes(), b.as_bytes());
         let wanted = match order.by {
             By::Best | By::Name => names,
-            By::Size => x.size.cmp(&y.size),
+            By::Size => (x.size, x.inside).cmp(&(y.size, y.inside)),
             By::Modified => x.modified.cmp(&y.modified),
         };
         let wanted = if order.is_down { wanted.reverse() } else { wanted };
@@ -466,7 +596,7 @@ pub(crate) fn top() -> Vec<Entry> {
 }
 
 fn place(name: impl Into<OsString>, path: PathBuf) -> Entry {
-    Entry { name: name.into(), path: Some(path), size: 0, modified: None, is_dir: true, hidden: false }
+    Entry { name: name.into(), path: Some(path), size: 0, inside: None, modified: None, is_dir: true, hidden: false }
 }
 
 #[cfg(test)]

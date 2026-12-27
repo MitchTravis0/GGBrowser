@@ -26,6 +26,15 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, all: &str, now: &mut Option<T>, choi
     });
 }
 
+/// The names of what was chosen.
+pub(super) fn describe(filter: Filter) -> impl Iterator<Item = String> {
+    fn name<T: Copy + PartialEq>(now: Option<T>, choices: &[(T, &str)]) -> Option<String> {
+        choices.iter().find(|(one, _)| Some(*one) == now).map(|(_, name)| (*name).into())
+    }
+    let kind = filter.kind.map(|kind| icons::kind(kind).into());
+    [kind, name(filter.days, &DAYS), name(filter.size, &SIZES)].into_iter().flatten()
+}
+
 impl Window {
     pub(super) fn filters(&mut self, ui: &mut Ui) {
         if self.wanted().is_space() {
@@ -41,6 +50,14 @@ impl Window {
             choice(ui, "Any kind", &mut self.filter.kind, &kinds);
             choice(ui, "Any date", &mut self.filter.days, &DAYS);
             choice(ui, "Any size", &mut self.filter.size, &SIZES);
+            let saved = self.settings.saved(&self.wanted());
+            let text = saved.map_or("Save search…".into(), |saved| format!("Saved as “{}”", saved.name));
+            let color = if saved.is_some() { palette(ui).accent } else { palette(ui).muted };
+            let button = ui.button(egui::RichText::new(text).size(13.0).color(color)).on_hover_text("Ctrl+S");
+            if button.clicked() {
+                button.surrender_focus();
+                self.pending = Some(Do::SaveSearch);
+            }
         });
         self.ask();
     }

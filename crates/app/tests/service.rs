@@ -6,11 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
+use ggb_app::folder::Browser;
 use ggb_app::search::{Answer, Found, Searcher, Source, Wanted};
 use ggb_bench::follow::scan_folder;
+use ggb_core::{By, Order};
 use ggb_platform::Scan;
 use ggb_service::client::{Client, RunBy};
 use ggb_service::{Service, Settings};
@@ -210,14 +213,41 @@ fn finds_real_files() {
     let wrong = wait(&searcher, "wrong search", |answer| answer.error.is_some());
     assert!(wrong.error.unwrap().contains("needs a size"));
 
+    // The list of a folder has the sizes of those in it, also after a change.
+    let by_size = Order::new(By::Size, true);
+    let browser = Browser::with(Arc::default(), Some(Source::Service(test.pipe.clone())), || {});
+    browser.sort(by_size);
+    browser.open(Some(test.root.clone()));
+    let wait_for_size = |what: &str, size: Option<u64>| {
+        let start = Instant::now();
+        loop {
+            if let Some(answer) = browser.answer_within(Duration::from_millis(50)) {
+                let row = answer.found.row(0);
+                if (&*row.name, row.inside) == ("app sub", size) {
+                    return println!("{what}: after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{what}: never");
+        }
+    };
+    // Its only file is empty, which is still known.
+    wait_for_size("size of a folder", Some(0));
+    fs::write(file("app sub").join("more.bin"), vec![1; 70_000]).unwrap();
+    wait_for_size("new size of a folder", Some(70_000));
+    fs::remove_file(file("app sub").join("more.bin")).unwrap();
+    wait_for_size("old size of a folder", Some(0));
+
     // The service stops and comes back, while a file changes in between.
     searcher.ask(everywhere("appnew"));
     wait(&searcher, "right search", has("appnew.txt"));
     drop(service);
+    wait_for_size("no size without a service", None);
     wait_for_notice(&searcher, Some("isn't running"));
     fs::write(file("appnew second.txt"), "").unwrap();
     let service = test.service();
     wait(&searcher, "after a restart", has("appnew second.txt"));
+    wait_for_size("size after a restart", Some(0));
+    drop(browser);
     wait_for_notice(&searcher, None);
 
     // Another window, when this user has all the connections allowed already.

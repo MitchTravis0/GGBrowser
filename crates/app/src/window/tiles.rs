@@ -124,14 +124,7 @@ impl Window {
             ui.add_space(10.0);
             title(ui, &about.name);
             let kind = icons::kind(about.icon());
-            small(
-                ui,
-                if about.size.is_empty() || about.is_dir && !about.is_top && about.part.is_none() {
-                    kind.into()
-                } else {
-                    format!("{kind}, {}", about.size)
-                },
-            );
+            small(ui, if about.size.is_empty() { kind.into() } else { format!("{kind}, {}", about.size) });
             if let Some(modified) = about.modified {
                 let what = if about.is_top { "Opened" } else { "Changed" };
                 small(ui, format!("{what} {}", text::when(modified, look.now)));
