@@ -1,10 +1,12 @@
 //! What the user is asked about archives: where to extract them, and the password.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{self, Button, Id, Modal, RichText, TextEdit};
 
 use crate::copy::Made;
+use crate::inside::Archives;
 use crate::jobs::Report;
 use crate::picker::{Picker, Picking};
 use crate::rename::name_of;
@@ -17,6 +19,16 @@ use crate::{archive, folder};
 pub enum About {
     Folder,
     Password,
+}
+
+/// What the question is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Then {
+    Extract,
+    /// Only to see what is in it.
+    Look,
+    /// To open one file with its usual program.
+    Open,
 }
 
 pub struct Question {
@@ -33,6 +45,11 @@ pub struct Question {
     show_password: bool,
     is_new: bool,
     picking: Picking,
+    pub(crate) then: Then,
+    /// The paths in the archive, if only some of it is wanted.
+    pub(crate) only: Option<Vec<PathBuf>>,
+    /// Knows the passwords that were typed before.
+    pub(crate) known: Arc<Archives>,
     /// From the archives before.
     pub(crate) made: Vec<Made>,
     pub(crate) report: Report,
@@ -57,9 +74,17 @@ impl Question {
             show_password: false,
             is_new: true,
             picking: Picking::default(),
+            then: Then::Extract,
+            only: None,
+            known: Arc::default(),
             made: Vec::new(),
             report: Report::default(),
         }
+    }
+
+    /// About this part of an archive, or all of it.
+    pub(crate) fn of(archive: Chosen, only: Option<Vec<PathBuf>>, into: Option<PathBuf>, then: Then) -> Self {
+        Self { only, then, ..Self::new(vec![archive], into) }
     }
 
     pub(crate) fn ask(&mut self, about: About, text: String, problem: Option<String>) {
@@ -85,14 +110,21 @@ impl Question {
 
     pub(crate) fn show(&mut self, ctx: &egui::Context, picker: &Picker) -> Choice {
         self.is_new |= self.picking.take(&mut self.text, &mut self.problem);
-        let what = match &self.archives[..] {
-            [one] => format!("“{}”", name_of(&one.path)),
-            more if self.about == About::Folder => format!("{} archives", text::count(more.len() as u64)),
-            more => format!("“{}”", more.first().map(|one| name_of(&one.path)).unwrap_or_default()),
+        let what = match (&self.archives[..], &self.only) {
+            ([one], only) if self.about == About::Folder => match only.as_deref() {
+                Some([part]) => format!("“{}”", name_of(part)),
+                Some(parts) => format!("{} things", text::count(parts.len() as u64)),
+                None => format!("“{}”", name_of(&one.path)),
+            },
+            (more, _) if self.about == About::Folder => format!("{} archives", text::count(more.len() as u64)),
+            (more, _) => format!("“{}”", more.first().map(|one| name_of(&one.path)).unwrap_or_default()),
         };
         let (title, label, button) = match self.about {
             About::Folder => (format!("Extract {what}"), "To this folder", "Extract"),
-            About::Password => (format!("{what} needs a password"), "Password", "Extract"),
+            About::Password => {
+                let button = if self.then == Then::Extract { "Extract" } else { "Open" };
+                (format!("{what} needs a password"), "Password", button)
+            }
         };
         let mut choice = Choice::None;
         let modal = Modal::new(Id::unique("extracting")).frame(theme::question(ctx)).show(ctx, |ui| {

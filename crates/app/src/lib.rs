@@ -14,6 +14,7 @@ pub mod drives;
 pub mod extracting;
 pub mod folder;
 mod icons;
+pub mod inside;
 pub mod jobs;
 pub mod measure;
 pub mod open;

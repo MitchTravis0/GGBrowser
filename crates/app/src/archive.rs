@@ -26,7 +26,7 @@ use zip::result::ZipError;
 
 use crate::actions::{Content, Identity, Problem, check_name, content, patiently, system};
 use crate::copy::{Kind, Made, with_free_name};
-use crate::folder::literal;
+use crate::folder::{literal, seconds};
 use crate::jobs::Progress;
 use crate::rename::name_of;
 use crate::text;
@@ -52,6 +52,22 @@ const ENDS: [&str; 13] = ["zip", "7z", "tar", "tgz", "gz", "tbz", "tbz2", "bz2",
 /// Whether a file with this name can probably be extracted.
 pub fn is_archive(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, end)| ENDS.iter().any(|one| end.eq_ignore_ascii_case(one)))
+}
+
+/// The chosen parts of an archive, as paths in it. What is in a chosen folder belongs to it.
+#[derive(Clone, Debug)]
+pub(crate) struct Only(HashSet<PathBuf>);
+
+impl Only {
+    pub(crate) fn new(chosen: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self(chosen.into_iter().collect())
+    }
+
+    /// How many folders above the chosen part are left out. `None` if this isn't in any.
+    fn above(&self, place: &Path) -> Option<usize> {
+        let chosen = place.ancestors().filter(|part| self.0.contains(*part)).last()?;
+        Some(chosen.components().count() - 1)
+    }
 }
 
 /// Why nothing was extracted.
@@ -146,6 +162,11 @@ fn parts(path: &[u8], with_backslash: bool) -> Option<Vec<&[u8]>> {
     (!parts.contains(&&b".."[..])).then_some(parts)
 }
 
+/// Where it goes on this system.
+fn cleaned(parts: &[&[u8]]) -> PathBuf {
+    parts.iter().map(|part| clean(part).0).collect()
+}
+
 /// Whether a link in a folder this deep stays inside of the archive. Links can lead through other links, so after the
 /// first real name it must not go up again: that would be up from wherever the other link leads.
 fn stays_inside(target: &[u8], depth: usize) -> bool {
@@ -194,12 +215,24 @@ struct Into<'a> {
     renamed: usize,
     special: usize,
     no_mark: bool,
+    /// Everything if there is none.
+    only: Option<Only>,
 }
 
 /// What ends all of it, and not only one file.
 type Flow = Result<(), Stop>;
 
 impl Into<'_> {
+    /// How many folders at the start of the path are left out. `None` if nobody chose this.
+    fn above(&self, parts: &[&[u8]]) -> Option<usize> {
+        self.only.as_ref().map_or(Some(0), |only| only.above(&cleaned(parts)))
+    }
+
+    /// Whether it has to be read at all.
+    fn wants(&self, name: &[u8]) -> bool {
+        self.only.is_none() || parts(name, self.with_backslash).is_some_and(|parts| self.above(&parts).is_some())
+    }
+
     fn problem(&mut self, name: &[u8], why: &str) {
         if self.problems.len() < MOST_PROBLEMS {
             self.problems.push(format!("“{}” wasn't extracted: {why}", String::from_utf8_lossy(name)));
@@ -277,7 +310,10 @@ impl Into<'_> {
             self.problem(name, "it is in too many folders");
             return Ok(());
         }
-        let place = match self.place(&parts) {
+        let key = parts.join(&b'/');
+        let Some(above) = self.above(&parts) else { return Ok(()) };
+        let parts = &parts[above..];
+        let place = match self.place(parts) {
             Ok(place) => place,
             Err(error) if error.kind() == io::ErrorKind::StorageFull => return Err(full()),
             Err(error) => {
@@ -303,14 +339,18 @@ impl Into<'_> {
             What::File { data, is_program, modified } => {
                 let place = self.file(name, &place, data, is_program, modified)?;
                 if let Some(place) = place {
-                    self.files.insert(parts.join(&b'/'), place);
+                    self.files.insert(key, place);
                 }
                 Ok(())
             }
             What::Same(first) => {
                 let first = self::parts(&first, self.with_backslash).map(|parts| parts.join(&b'/'));
                 let Some(first) = first.and_then(|first| self.files.get(&first)) else {
-                    self.problem(name, "it is another name of a file that isn't there");
+                    let why = match self.only {
+                        Some(_) => "it is another name of a file that wasn't chosen",
+                        None => "it is another name of a file that isn't there",
+                    };
+                    self.problem(name, why);
                     return Ok(());
                 };
                 let path = self.root.join(first);
@@ -509,24 +549,230 @@ fn read_mark(_: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Extracts one archive into a folder. Returns what was made there and what didn't work. Otherwise nothing is left.
+fn open(path: &Path) -> Result<(File, Format), Stop> {
+    let mut file = File::open(literal(path)).map_err(|error| Stop::Failed(format!("It can't be opened: {error}")))?;
+    let mut start = Vec::new();
+    Read::by_ref(&mut file).take(512).read_to_end(&mut start).map_err(|error| damaged(&error))?;
+    file.seek(SeekFrom::Start(0)).map_err(|error| damaged(&error))?;
+    let format =
+        format(&start, &name_of(path)).ok_or_else(|| Stop::Failed("This isn't a ZIP, 7z or tar archive.".into()))?;
+    Ok((file, format))
+}
+
+fn open_seven(file: &File, password: &str) -> Result<ArchiveReader<BufReader<File>>, Stop> {
+    let open = |password: &str| {
+        let mut file = file.try_clone()?;
+        file.seek(SeekFrom::Start(0))?;
+        ArchiveReader::new_with_memory_limit(BufReader::new(file), Password::from(password), MEMORY_KB as usize)
+    };
+    match open(password) {
+        Ok(seven) => Ok(seven),
+        Err(SevenError::PasswordRequired) => Err(Stop::Password { is_wrong: false }),
+        Err(_) if !password.is_empty() && matches!(open(""), Err(SevenError::PasswordRequired)) => {
+            Err(Stop::Password { is_wrong: true })
+        }
+        Err(SevenError::MaxMemLimited { .. }) => Err(too_much_memory()),
+        Err(error) => Err(damaged(&error)),
+    }
+}
+
+/// Also if it isn't text.
+fn zip_name(zip: &mut ZipArchive<BufReader<File>>, at: usize) -> Vec<u8> {
+    if let Some(Ok(name)) = zip.name_for_index(at) {
+        return name.as_bytes().to_vec();
+    }
+    zip.by_index_raw(at).map(|entry| entry.name_raw().to_vec()).unwrap_or_default()
+}
+
+/// One thing in an archive, where extracting would put it.
+pub(crate) struct Item {
+    pub place: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    /// In seconds since 1970.
+    pub modified: Option<i64>,
+}
+
+/// What is in an archive.
+#[derive(Default)]
+pub(crate) struct List {
+    pub items: Vec<Item>,
+    /// Why something is missing.
+    pub problem: Option<String>,
+    /// Of all paths, which are kept in memory.
+    bytes: usize,
+    outside: usize,
+}
+
+impl List {
+    /// `false` if it is full.
+    fn add(&mut self, name: &[u8], with_backslash: bool, is_dir: bool, size: u64, modified: Option<i64>) -> bool {
+        let Some(parts) = parts(name, with_backslash).filter(|parts| parts.len() <= DEPTH) else {
+            self.outside += 1;
+            return true;
+        };
+        if parts.is_empty() {
+            return true;
+        }
+        self.bytes += name.len();
+        if self.items.len() >= MOST_ITEMS || self.bytes > MOST_BYTES {
+            let count = text::count(self.items.len() as u64);
+            self.problem = Some(format!("Only the first {count} things are shown. Extracting gets all."));
+            return false;
+        }
+        self.items.push(Item { place: cleaned(&parts), is_dir, size, modified });
+        true
+    }
+}
+
+const MOST_ITEMS: usize = 1_000_000;
+const MOST_BYTES: usize = 256 << 20;
+
+/// Fails once nobody wants it any more. A packed tar has to be read to its end, which can take minutes.
+struct Watched<'a, R> {
+    inner: R,
+    is_stopped: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if (self.is_stopped)() { Err(io::Error::other("stopped")) } else { self.inner.read(bytes) }
+    }
+}
+
+/// Lists what is in an archive, without extracting anything.
+pub(crate) fn list(path: &Path, password: &str, is_stopped: &dyn Fn() -> bool) -> Result<List, Stop> {
+    let (file, format) = open(path)?;
+    let mut list = List::default();
+    match format {
+        Format::Zip => {
+            let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|error| damaged(&error))?;
+            for at in 0..zip.len() {
+                if is_stopped() {
+                    return Err(Stop::Cancelled);
+                }
+                let name = zip_name(&mut zip, at);
+                let entry = zip.by_index_data(at).map_err(|error| damaged(&error))?;
+                let is_dir = entry.is_dir() || name.ends_with(b"\\") && entry.size() == 0;
+                let modified = entry.last_modified().and_then(from_dos).map(seconds);
+                if !list.add(&name, true, is_dir, entry.size(), modified) {
+                    break;
+                }
+            }
+        }
+        Format::SevenZip => {
+            let seven = open_seven(&file, password)?;
+            for entry in seven.archive().files.iter().filter(|entry| !entry.is_anti_item) {
+                let modified = entry.has_last_modified_date.then(|| seconds(entry.last_modified_date.into()));
+                if !list.add(entry.name.as_bytes(), true, entry.is_directory, entry.size, modified) {
+                    break;
+                }
+            }
+        }
+        Format::Stream(packed) => {
+            let result = list_stream(&file, packed, path, &mut list, is_stopped);
+            if is_stopped() {
+                return Err(Stop::Cancelled);
+            }
+            result?;
+        }
+    }
+    if list.outside > 0 {
+        let count = many(list.outside, "thing");
+        list.problem.get_or_insert(format!("{count} left out, because the path leads out of the archive."));
+    }
+    Ok(list)
+}
+
+fn list_stream(
+    file: &File,
+    packed: Packed,
+    path: &Path,
+    list: &mut List,
+    is_stopped: &dyn Fn() -> bool,
+) -> Result<(), Stop> {
+    let left = Rc::new(Cell::new(HEADERS));
+    if packed == Packed::No {
+        // The content is jumped over.
+        let mut tar = tar::Archive::new(Limited { inner: BufReader::new(file), left: left.clone() });
+        let entries = tar.entries_with_seek().map_err(|error| damaged(&error))?;
+        return list_tar(entries, &left, false, list, is_stopped);
+    }
+    let file = BufReader::with_capacity(128 << 10, Watched { inner: file, is_stopped });
+    let mut data = unpacked(file, packed)?;
+    let mut start = Vec::new();
+    data.by_ref().take(512).read_to_end(&mut start).map_err(|error| damaged(&error))?;
+    if start.len() == 512 && is_tar(&start) {
+        let data = io::Cursor::new(start).chain(data);
+        let mut tar = tar::Archive::new(Limited { inner: data, left: left.clone() });
+        let entries = tar.entries().map_err(|error| damaged(&error))?;
+        return list_tar(entries, &left, true, list, is_stopped);
+    }
+    // Nothing says how large it is, except reading all of it.
+    let rest = io::copy(&mut data, &mut io::sink()).map_err(|error| damaged(&error))?;
+    let modified = fs::metadata(literal(path)).and_then(|data| data.modified()).ok().map(seconds);
+    let name = stem_of_single(path.file_name().unwrap_or_default());
+    list.add(&name, false, false, start.len() as u64 + rest, modified);
+    Ok(())
+}
+
+fn list_tar<R: Read>(
+    mut entries: tar::Entries<R>,
+    left: &Cell<u64>,
+    drains: bool,
+    list: &mut List,
+    is_stopped: &dyn Fn() -> bool,
+) -> Result<(), Stop> {
+    loop {
+        left.set(HEADERS);
+        let Some(entry) = entries.next() else { return Ok(()) };
+        left.set(u64::MAX);
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if list.items.is_empty() => return Err(damaged(&error)),
+            Err(error) => {
+                list.problem = Some(format!("The archive is damaged ({error}), so the files after that are missing."));
+                return Ok(());
+            }
+        };
+        if is_stopped() {
+            return Err(Stop::Cancelled);
+        }
+        let name = entry.path_bytes().into_owned();
+        let header = entry.header();
+        let kind = header.entry_type();
+        let is_dir = kind.is_dir() || kind.is_file() && name.ends_with(b"/");
+        let modified = header.mtime().ok().and_then(|time| i64::try_from(time).ok());
+        let is_shown = is_dir
+            || kind.is_file()
+            || kind.is_contiguous()
+            || kind.is_gnu_sparse()
+            || kind.is_symlink()
+            || kind.is_hard_link();
+        if is_shown && !list.add(&name, false, is_dir, entry.size(), modified) {
+            return Ok(());
+        }
+        // Otherwise the rest would count as the next header.
+        if drains && let Err(error) = io::copy(&mut entry, &mut io::sink()) {
+            list.problem = Some(format!("The archive is damaged ({error}), so the files after that are missing."));
+            return Ok(());
+        }
+    }
+}
+
+/// Extracts one archive into a folder, or only some of it. Returns what was made there and what didn't work. Otherwise nothing is left.
 pub(crate) fn extract(
     archive: &Chosen,
     into: &Path,
     password: &str,
+    only: Option<Only>,
     lists: Option<&Path>,
     progress: &Progress,
     show: &dyn Fn(),
 ) -> Result<(Vec<Made>, Vec<String>), Stop> {
     let name = archive.path.file_name().unwrap_or_default();
-    let mut file =
-        File::open(literal(&archive.path)).map_err(|error| Stop::Failed(format!("It can't be opened: {error}")))?;
+    let (file, format) = open(&archive.path)?;
     let size = file.metadata().map_err(|error| damaged(&error))?.len();
-    let mut start = Vec::new();
-    Read::by_ref(&mut file).take(512).read_to_end(&mut start).map_err(|error| damaged(&error))?;
-    file.seek(SeekFrom::Start(0)).map_err(|error| damaged(&error))?;
-    let format = format(&start, &name.to_string_lossy())
-        .ok_or_else(|| Stop::Failed("This isn't a ZIP, 7z or tar archive.".into()))?;
     let free = system::free_space(into);
     let enough = |bytes: u64| match free {
         Some(free) if free < bytes => {
@@ -561,13 +807,18 @@ pub(crate) fn extract(
         renamed: 0,
         special: 0,
         no_mark: false,
+        only,
     };
     // Everything that needs no writing comes first, such as asking for the password.
     let mut work: Box<dyn FnMut(&mut Into) -> Flow> = match format {
         Format::Zip => {
             let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|error| damaged(&error))?;
-            let mut bytes = 0u64;
+            let (mut bytes, mut count) = (0u64, 0);
             for at in 0..zip.len() {
+                if !target.wants(&zip_name(&mut zip, at)) {
+                    continue;
+                }
+                count += 1;
                 let entry = zip.by_index_data(at).map_err(|error| damaged(&error))?;
                 if entry.encrypted() && password.is_empty() {
                     return Err(Stop::Password { is_wrong: false });
@@ -575,32 +826,21 @@ pub(crate) fn extract(
                 bytes = bytes.saturating_add(entry.size());
             }
             enough(bytes)?;
-            start_count(zip.len(), bytes);
+            start_count(count, bytes);
             let password = password.to_owned();
             Box::new(move |target| from_zip(&mut zip, &password, target))
         }
         Format::SevenZip => {
-            let open = |password: &str| {
-                let file = file.try_clone()?;
-                ArchiveReader::new_with_memory_limit(BufReader::new(file), Password::from(password), MEMORY_KB as usize)
-            };
-            let mut seven = match open(password) {
-                Ok(seven) => seven,
-                Err(SevenError::PasswordRequired) => return Err(Stop::Password { is_wrong: false }),
-                Err(_) if !password.is_empty() && matches!(open(""), Err(SevenError::PasswordRequired)) => {
-                    return Err(Stop::Password { is_wrong: true });
-                }
-                Err(SevenError::MaxMemLimited { .. }) => return Err(too_much_memory()),
-                Err(error) => return Err(damaged(&error)),
-            };
+            let mut seven = open_seven(&file, password)?;
             let entries = &seven.archive().files;
+            let wanted = || entries.iter().filter(|entry| target.wants(entry.name.as_bytes()));
             let is_locked = (0..entries.len()).any(|at| seven.archive().is_file_encrypted(at));
             if is_locked && password.is_empty() {
                 return Err(Stop::Password { is_wrong: false });
             }
-            let bytes = entries.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.size));
+            let bytes = wanted().fold(0u64, |sum, entry| sum.saturating_add(entry.size));
             enough(bytes)?;
-            start_count(entries.len(), bytes);
+            start_count(wanted().count(), bytes);
             Box::new(move |target| from_seven(&mut seven, is_locked, target))
         }
         Format::Stream(packed) => {
@@ -642,11 +882,14 @@ pub(crate) fn extract(
         target.make_links();
         target.sum_up();
         if target.made.is_empty() {
-            let why =
-                if target.problems.is_empty() { "The archive is empty.".into() } else { target.problems.join("\n") };
+            let why = match (target.problems.is_empty(), &target.only) {
+                (false, _) => target.problems.join("\n"),
+                (true, None) => "The archive is empty.".into(),
+                (true, Some(_)) => "It isn't in the archive any more.".into(),
+            };
             return Err(Stop::Failed(why));
         }
-        finish(&target, &who, into, &stem(name), archive)
+        finish(&mut target, &who, into, &stem(name), archive)
     });
     drop(work);
     // What is left of the folder: all of it, or nothing, or it is empty.
@@ -673,7 +916,7 @@ pub(crate) fn remove(root: &Path, who: &Identity) -> Result<(), Problem> {
 }
 
 /// Waits until everything is on the disk, and then gives it its real name in one step.
-fn finish(target: &Into, who: &Identity, into: &Path, stem: &OsStr, archive: &Chosen) -> Result<Vec<Made>, Stop> {
+fn finish(target: &mut Into, who: &Identity, into: &Path, stem: &OsStr, archive: &Chosen) -> Result<Vec<Made>, Stop> {
     let files: Vec<_> =
         target.made.iter().filter(|made| made.1 == Kind::File).map(|made| target.root.join(&made.0)).collect();
     let files: Vec<_> = files.iter().map(PathBuf::as_path).collect();
@@ -686,6 +929,9 @@ fn finish(target: &Into, who: &Identity, into: &Path, stem: &OsStr, archive: &Ch
     }
     if target.progress.is_stopped() {
         return Err(Stop::Cancelled);
+    }
+    if target.only.is_some() {
+        return finish_each(target, into, archive);
     }
     let is_top = |place: &Path| place.components().count() == 1;
     let mut tops = target.made.iter().filter(|made| is_top(&made.0));
@@ -721,6 +967,35 @@ fn finish(target: &Into, who: &Identity, into: &Path, stem: &OsStr, archive: &Ch
     Ok(made)
 }
 
+/// Without a folder around them, because only some things were chosen. Each one gets its real name in one step.
+fn finish_each(target: &mut Into, into: &Path, archive: &Chosen) -> Result<Vec<Made>, Stop> {
+    let mut moved = HashMap::new();
+    let mut problems = Vec::new();
+    for (place, kind, who, _) in target.made.iter().filter(|made| made.0.components().count() == 1) {
+        let result = with_free_name(place.as_os_str(), *kind == Kind::Folder, true, |name| {
+            let path = into.join(name);
+            patiently(|| system::rename(&target.root.join(place), &path, who, None)).map(|(who, _)| (path, who))
+        });
+        match result {
+            Ok(top) => drop(moved.insert(place.clone(), top)),
+            Err(problem) => problems.push(problem.explain(&place.to_string_lossy(), "")),
+        }
+    }
+    if moved.is_empty() {
+        return Err(Stop::Failed(problems.join("\n")));
+    }
+    target.problems.append(&mut problems);
+    let made = target.made.iter().filter_map(|(place, kind, who, content)| {
+        let first = PathBuf::from(place.components().next()?.as_os_str());
+        let (top, top_who) = moved.get(&first)?;
+        let is_first = *place == first;
+        let path = if is_first { top.clone() } else { top.join(place.strip_prefix(&first).ok()?) };
+        let who = if is_first { top_who.clone() } else { who.clone() };
+        Some(Made::extracted(&archive.path, (path, who, *content), *kind, is_first))
+    });
+    Ok(made.collect())
+}
+
 fn too_much_memory() -> Stop {
     Stop::Failed("It needs more than 1 GB of memory to extract, which this app doesn't allow.".into())
 }
@@ -728,28 +1003,23 @@ fn too_much_memory() -> Stop {
 fn from_zip(zip: &mut ZipArchive<BufReader<File>>, password: &str, target: &mut Into) -> Flow {
     for at in 0..zip.len() {
         // Read before the entry borrows the archive.
-        let shown = zip.name_for_index(at).and_then(Result::ok).unwrap_or_default().into_owned();
+        let shown = zip_name(zip, at);
+        if !target.wants(&shown) {
+            continue;
+        }
         let options = ZipReadOptions::new().password((!password.is_empty()).then_some(password.as_bytes()));
         let mut entry = match zip.by_index_with_options(at, options) {
             Ok(entry) => entry,
             Err(ZipError::InvalidPassword) => return Err(Stop::Password { is_wrong: true }),
             Err(error) => {
-                target.problem(shown.as_bytes(), &format!("this app can't read it ({error})"));
+                target.problem(&shown, &format!("this app can't read it ({error})"));
                 target.progress.done.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         };
-        let name = match entry.name() {
-            Ok(name) => name.as_bytes().to_vec(),
-            Err(_) => entry.name_raw().to_vec(),
-        };
+        let name = shown;
         let mode = entry.unix_mode().unwrap_or(0);
-        let modified = entry.last_modified().and_then(|date| {
-            from_local(
-                (date.year().into(), date.month().into(), date.day().into()),
-                [date.hour().into(), date.minute().into(), date.second().into()],
-            )
-        });
+        let modified = entry.last_modified().and_then(from_dos);
         // Some programs write folders with a backslash.
         if entry.is_dir() || name.ends_with(b"\\") && entry.size() == 0 {
             target.add(&name, What::Folder)?;
@@ -782,11 +1052,17 @@ fn add_link(name: &[u8], data: &mut dyn Read, target: &mut Into) -> Flow {
 
 fn from_seven(seven: &mut ArchiveReader<BufReader<File>>, is_locked: bool, target: &mut Into) -> Flow {
     let mut flow = Ok(());
+    let needed = needed(seven.archive(), target);
     let result = seven.for_each_entries_with_decision(|entry, data| {
         // The upper half is from Unix, if this is set.
         let mode = if entry.windows_attributes & 0x8000 != 0 { entry.windows_attributes >> 16 } else { 0 };
         let before = target.problems.len() + target.more_problems;
         let name = entry.name.as_bytes();
+        if !target.wants(name) {
+            // The rest of the block is only read if something in it is wanted.
+            let is_needed = needed.contains(&entry.name);
+            return Ok(if is_needed { EntryDecision::Continue } else { EntryDecision::SkipBlock });
+        }
         flow = if entry.is_anti_item {
             // Means "delete this", which we don't.
             Ok(())
@@ -827,6 +1103,24 @@ fn from_seven(seven: &mut ArchiveReader<BufReader<File>>, is_locked: bool, targe
     }
 }
 
+/// The names that come before something wanted in the same block, because a block can only be read from its start.
+fn needed(archive: &sevenz_rust2::Archive, target: &Into) -> HashSet<String> {
+    if target.only.is_none() {
+        return HashSet::new();
+    }
+    let mut needed = HashSet::new();
+    let mut wanted = HashSet::new();
+    for (entry, block) in archive.files.iter().zip(&archive.stream_map.file_block_index).rev() {
+        if target.wants(entry.name.as_bytes()) {
+            wanted.insert(*block);
+        }
+        if wanted.contains(block) {
+            needed.insert(entry.name.clone());
+        }
+    }
+    needed
+}
+
 fn ends_early(error: &dyn std::fmt::Display) -> String {
     format!("The archive is damaged ({error}), so the files after that are missing.")
 }
@@ -864,15 +1158,19 @@ impl<R: Read> Read for Limited<R> {
     }
 }
 
+impl<R: Seek> Seek for Limited<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
 /// The name of a single packed file: without the last end.
 fn stem_of_single(name: &OsStr) -> Vec<u8> {
     Path::new(name).file_stem().unwrap_or(name).as_encoded_bytes().to_vec()
 }
 
-fn from_stream(file: File, packed: Packed, name: &[u8], modified: Option<i64>, target: &mut Into) -> Flow {
-    let progress = target.progress;
-    let file = BufReader::with_capacity(128 << 10, Counted { file, progress });
-    let mut data: Box<dyn Read + '_> = match packed {
+fn unpacked<'a>(file: BufReader<impl Read + 'a>, packed: Packed) -> Result<Box<dyn Read + 'a>, Stop> {
+    Ok(match packed {
         Packed::No => Box::new(file),
         Packed::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(file)),
         Packed::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(file)),
@@ -882,7 +1180,13 @@ fn from_stream(file: File, packed: Packed, name: &[u8], modified: Option<i64>, t
             data.window_log_max(30).map_err(|error| damaged(&error))?;
             Box::new(data)
         }
-    };
+    })
+}
+
+fn from_stream(file: File, packed: Packed, name: &[u8], modified: Option<i64>, target: &mut Into) -> Flow {
+    let progress = target.progress;
+    let file = BufReader::with_capacity(128 << 10, Counted { file, progress });
+    let mut data = unpacked(file, packed)?;
     let mut start = Vec::new();
     data.by_ref().take(512).read_to_end(&mut start).map_err(|error| damaged(&error))?;
     let is_all = start.len() < 512;
@@ -919,6 +1223,7 @@ fn from_tar(data: impl Read, target: &mut Into) -> Flow {
         let modified = header.mtime().ok().and_then(|time| from_seconds(i64::try_from(time).ok()?));
         let kind = header.entry_type();
         match kind {
+            _ if !target.wants(&name) => {}
             _ if kind.is_dir() || kind.is_file() && name.ends_with(b"/") => target.add(&name, What::Folder)?,
             _ if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() => {
                 target.add(&name, What::File { data: &mut entry, is_program, modified })?;
@@ -957,6 +1262,13 @@ fn from_tar(data: impl Read, target: &mut Into) -> Flow {
 fn from_seconds(seconds: i64) -> Option<SystemTime> {
     let apart = Duration::from_secs(seconds.unsigned_abs());
     if seconds < 0 { UNIX_EPOCH.checked_sub(apart) } else { UNIX_EPOCH.checked_add(apart) }
+}
+
+fn from_dos(date: zip::DateTime) -> Option<SystemTime> {
+    from_local(
+        (date.year().into(), date.month().into(), date.day().into()),
+        [date.hour().into(), date.minute().into(), date.second().into()],
+    )
 }
 
 /// ZIP has the time of the clock on the wall where it was made. Taken as that of this place, like other programs do.

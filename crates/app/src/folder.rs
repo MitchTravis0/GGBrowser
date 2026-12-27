@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use ggb_core::{By, Order, fold_char, natural};
 
+use crate::inside::{self, Archives, Contents};
 use crate::search::{Answer, Found, Wanted, until_refresh};
 
 /// What is above all folders: the list of drives.
@@ -31,6 +32,8 @@ pub struct Entry {
 struct Listing {
     entries: Vec<Entry>,
     error: Option<String>,
+    /// If the folder is in an archive.
+    inside: Option<Arc<Contents>>,
 }
 
 struct State {
@@ -47,6 +50,7 @@ struct Shared {
     changed: Condvar,
     arrived: Condvar,
     ready: Box<dyn Fn() + Send + Sync>,
+    archives: Arc<Archives>,
 }
 
 pub struct Browser(Arc<Shared>);
@@ -54,11 +58,17 @@ pub struct Browser(Arc<Shared>);
 impl Browser {
     /// `ready` is called from another thread whenever there is something new.
     pub fn new(ready: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with(Arc::default(), ready)
+    }
+
+    /// Shares what is known about archives.
+    pub(crate) fn with(archives: Arc<Archives>, ready: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(Shared {
             state: Mutex::new(State { visit: 0, in_front: true, order: Order::default(), new: None }),
             changed: Condvar::new(),
             arrived: Condvar::new(),
             ready: Box::new(ready),
+            archives,
         }))
     }
 
@@ -122,6 +132,7 @@ impl Shared {
     /// can rename the folders above it.
     fn follow(&self, visit: u64, place: Option<PathBuf>) {
         let mut shown: Option<(Arc<Vec<Entry>>, Option<String>, Order)> = None;
+        let mut inside: Option<Arc<Contents>> = None;
         let mut start = Instant::now();
         let mut time = Duration::ZERO;
         loop {
@@ -129,23 +140,33 @@ impl Shared {
             let listing = match &shown {
                 // Only the order has changed, so there is no need to wait for the drive.
                 Some((entries, error, old)) if *old != order => {
-                    Listing { entries: entries.to_vec(), error: error.clone() }
+                    Listing { entries: entries.to_vec(), error: error.clone(), inside: inside.clone() }
                 }
                 _ => {
                     start = Instant::now();
                     let listing = match &place {
-                        Some(place) => list(place),
-                        None => Listing { entries: top(), error: None },
+                        Some(place) => match self.list(visit, place) {
+                            Some(listing) => listing,
+                            None => return,
+                        },
+                        None => Listing { entries: top(), ..Listing::default() },
                     };
                     time = start.elapsed();
                     listing
                 }
             };
-            let Listing { mut entries, error } = listing;
-            sort(&mut entries, order);
-            let is_new = shown
-                .as_ref()
-                .is_none_or(|(old, problem, before)| **old != entries || *problem != error || *before != order);
+            let Listing { mut entries, error, inside: now } = listing;
+            // An archive can have a million files, and nothing in it changes.
+            let is_same = inside.as_ref().zip(now.as_ref()).is_some_and(|(old, now)| Arc::ptr_eq(old, now))
+                && shown.as_ref().is_some_and(|(.., before)| *before == order);
+            inside = now;
+            if !is_same {
+                sort(&mut entries, order);
+            }
+            let is_new = !is_same
+                && shown
+                    .as_ref()
+                    .is_none_or(|(old, problem, before)| **old != entries || *problem != error || *before != order);
             let mut state = self.lock();
             if state.visit != visit {
                 return;
@@ -160,6 +181,7 @@ impl Shared {
                     found: Found::InFolder(place.clone(), entries),
                     error,
                     time,
+                    inside: inside.clone(),
                 });
                 self.arrived.notify_all();
                 drop(state);
@@ -185,6 +207,19 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// `None` if another folder was opened meanwhile.
+    fn list(&self, visit: u64, place: &Path) -> Option<Listing> {
+        let listing = list(place);
+        let Some((archive, data)) = listing.error.as_ref().and_then(|_| inside::archive_of(place)) else {
+            return Some(listing);
+        };
+        let contents = self.archives.read(&archive, &data, &|| self.lock().visit != visit)?;
+        let (entries, error) = contents.list(place.strip_prefix(&archive).unwrap_or(Path::new("")));
+        Some(Listing { entries, error, inside: Some(contents) })
+    }
+}
+
 /// Large folders are listed less often. But one slow listing, because the drive was busy or asleep, must not stop the
 /// updates for minutes.
 fn until_next(took: Duration) -> Duration {
@@ -194,7 +229,7 @@ fn until_next(took: Duration) -> Duration {
 fn list(folder: &Path) -> Listing {
     let found = match fs::read_dir(literal(folder)) {
         Ok(found) => found,
-        Err(error) => return Listing { entries: Vec::new(), error: Some(explain(&error)) },
+        Err(error) => return Listing { entries: Vec::new(), error: Some(explain(&error)), inside: None },
     };
     let mut listing = Listing::default();
     for entry in found {
@@ -303,7 +338,12 @@ pub fn is_local(path: &Path) -> bool {
 
 /// Whether there is a folder at this path, or something else. Can take long.
 pub fn is_folder(path: &Path) -> Result<bool, String> {
-    fs::metadata(literal(path)).map(|data| data.is_dir()).map_err(|error| match error.kind() {
+    let found = fs::metadata(literal(path)).map(|data| data.is_dir());
+    // An archive is one, too, and so is what is in it.
+    if !matches!(found, Ok(true)) && inside::archive_of(path).is_some() {
+        return Ok(true);
+    }
+    found.map_err(|error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "There is no file or folder at this path.".into(),
         io::ErrorKind::PermissionDenied => "You don't have permission to open this path.".into(),
         _ => format!("Can't open this path: {error}"),

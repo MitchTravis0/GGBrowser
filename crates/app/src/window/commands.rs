@@ -6,6 +6,7 @@ use crate::setup::Job;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Do {
     Open,
+    OpenOutside,
     OpenInTab,
     ShowInFolder,
     Cut,
@@ -15,6 +16,7 @@ pub enum Do {
     MoveAcross,
     Extract,
     ExtractTo,
+    ExtractAll,
     Compress,
     NewFolder,
     Rename,
@@ -52,8 +54,9 @@ pub enum Do {
     UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 45] = [
+const ALL: [(Do, &str, &str); 47] = [
     (Do::Open, "Open", "Enter"),
+    (Do::OpenOutside, "Open with its usual program", ""),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
     (Do::Cut, "Cut", "Ctrl+X"),
@@ -63,6 +66,7 @@ const ALL: [(Do, &str, &str); 45] = [
     (Do::MoveAcross, "Move to the other side", ""),
     (Do::Extract, "Extract here", ""),
     (Do::ExtractTo, "Extract to…", ""),
+    (Do::ExtractAll, "Extract everything to…", ""),
     (Do::Compress, "Compress…", ""),
     (Do::NewFolder, "New folder", "Ctrl+Shift+N"),
     (Do::Rename, "Rename", "F2"),
@@ -102,7 +106,7 @@ const ALL: [(Do, &str, &str); 45] = [
 
 /// The menu of a file, in groups.
 const MENU: [&[Do]; 6] = [
-    &[Do::Open, Do::OpenInTab, Do::ShowInFolder],
+    &[Do::Open, Do::OpenOutside, Do::OpenInTab, Do::ShowInFolder],
     &[Do::Extract, Do::ExtractTo, Do::Compress],
     &[Do::Cut, Do::Copy, Do::Paste],
     &[Do::CopyAcross, Do::MoveAcross],
@@ -111,7 +115,8 @@ const MENU: [&[Do]; 6] = [
 ];
 
 /// That of the space next to the files.
-const EMPTY_MENU: [&[Do]; 3] = [&[Do::NewFolder, Do::Paste], &[Do::SelectAll, Do::Refresh], &[Do::Space, Do::Pin]];
+const EMPTY_MENU: [&[Do]; 3] =
+    [&[Do::NewFolder, Do::Paste, Do::ExtractAll], &[Do::SelectAll, Do::Refresh], &[Do::Space, Do::Pin]];
 
 /// Those that work everywhere, with their keys.
 const KEYS: [(Modifiers, Key, Do); 11] = [
@@ -144,25 +149,36 @@ impl Window {
         let is_top = !self.asked.is_search() && self.place.is_none();
         let is_free = !self.actions.busy();
         let some = !self.selection.is_empty() && !is_top;
+        let is_inside = self.may_be_inside();
         let one = || Some(self.shown()?.found.row(self.selection.one()?).is_dir);
         match action {
             Do::Open => self.selection.one().is_some(),
-            Do::OpenInTab | Do::PinThis => one() == Some(true),
+            Do::OpenOutside => one() == Some(false) && !is_top && !is_inside && self.has_archives(),
+            Do::OpenInTab => one() == Some(true),
+            Do::PinThis => one() == Some(true) && !is_inside,
             Do::ShowInFolder => {
                 self.selection.one().is_some() && (self.asked.is_search() || is_top && one() == Some(false))
             }
-            Do::Cut | Do::Copy | Do::Delete | Do::DeleteForGood => some,
-            Do::Rename => some && self.selection.one().is_some(),
-            Do::Paste | Do::NewFolder => is_free && self.place.is_some() && !self.asked.is_search(),
+            Do::Copy => some,
+            Do::Cut | Do::Delete | Do::DeleteForGood => some && !is_inside,
+            Do::Rename => some && !is_inside && self.selection.one().is_some(),
+            Do::Paste | Do::NewFolder => is_free && !is_inside && self.place.is_some() && !self.asked.is_search(),
             Do::CopyAcross | Do::MoveAcross => {
-                some && is_free && self.other_place().flatten().is_some_and(|other| Some(other) != self.place())
+                some && is_free
+                    && !(is_inside && action == Do::MoveAcross)
+                    && !self.is_other_inside()
+                    && self.other_place().flatten().is_some_and(|other| Some(other) != self.place())
             }
-            Do::Extract | Do::ExtractTo => some && is_free && self.has_archives(),
-            Do::Compress => some && is_free,
+            Do::ExtractTo if is_inside => some && is_free && self.inside().is_some(),
+            Do::ExtractAll => is_free && self.inside().is_some_and(|inside| inside.lock.is_none()),
+            Do::Extract | Do::ExtractTo => some && is_free && !is_inside && self.has_archives(),
+            Do::Compress => some && is_free && !is_inside,
             Do::Undo => is_free && self.actions.next_undo().is_some(),
             Do::Back => !self.back.is_empty(),
             Do::Forward => !self.forward.is_empty(),
-            Do::Up | Do::Pin => self.place.is_some(),
+            Do::Up => self.place.is_some(),
+            Do::Pin => self.place.is_some() && !is_inside,
+            Do::Space => !is_inside,
             Do::CloseTab | Do::NextTab => self.tabs.len() > 1,
             Do::OtherSide => self.other.is_some(),
             Do::SelectAll => !self.is_welcome() && self.shown().is_some_and(|answer| !answer.found.is_empty()),
@@ -179,7 +195,6 @@ impl Window {
             | Do::Split
             | Do::Grid
             | Do::Preview
-            | Do::Space
             | Do::Largest
             | Do::Heat
             | Do::Look
@@ -188,11 +203,32 @@ impl Window {
     }
 
     pub fn run(&mut self, action: Do, ctx: &egui::Context) {
+        // The keys do nothing if it can't, which needs a reason here.
+        let why = match action {
+            Do::NewFolder | Do::Compress | Do::Extract | Do::MoveAcross | Do::Pin | Do::PinThis | Do::Space
+                if self.may_be_inside() =>
+            {
+                Some("This doesn't work in an archive. Extract it first.")
+            }
+            Do::CopyAcross | Do::MoveAcross if self.is_other_inside() => {
+                Some("Files can't be added to an archive yet.")
+            }
+            _ => None,
+        };
+        if why.is_some() {
+            self.hint = why.map(Into::into);
+            return;
+        }
         if !self.can(action) {
             return;
         }
         match action {
             Do::Open => self.enter(ctx),
+            Do::OpenOutside => {
+                if let Some(path) = self.selected() {
+                    self.open_file(path, ctx);
+                }
+            }
             Do::OpenInTab => self.new_tab(self.selected()),
             Do::ShowInFolder => self.show_in_folder(),
             Do::Cut => self.remember(true, ctx),
@@ -201,6 +237,8 @@ impl Window {
             Do::CopyAcross => self.send_across(false, ctx),
             Do::MoveAcross => self.send_across(true, ctx),
             Do::Extract => self.extract(false, ctx),
+            Do::ExtractAll => self.ask_to_take_out(false),
+            Do::ExtractTo if self.inside().is_some() => self.ask_to_take_out(true),
             Do::ExtractTo => self.extract(true, ctx),
             Do::Compress => self.compress(),
             Do::NewFolder => self.start_folder(),
@@ -218,7 +256,12 @@ impl Window {
             Do::Forward => self.go_forward(),
             Do::Up => self.go_up(),
             Do::Home => self.open(None, None),
-            Do::Refresh => self.refresh(),
+            Do::Refresh => {
+                if let Some(inside) = self.inside() {
+                    self.archives.retry(&inside.archive.path);
+                }
+                self.refresh();
+            }
             Do::Pin => self.pin_or_unpin(),
             Do::NewTab => self.new_tab(self.place.clone()),
             Do::CloseTab => self.close_tab(self.tab),
@@ -296,7 +339,8 @@ impl Window {
         if asks {
             // The other side is where it is most likely to go. A search has no folder, but the archive does.
             let beside = || question.archives.first()?.path.parent();
-            let other = self.other_place().flatten().or_else(beside).map(Path::to_owned);
+            let other = self.other_place().flatten().filter(|_| !self.is_other_inside());
+            let other = other.or_else(beside).map(Path::to_owned);
             let folder = other.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
             question.ask(extracting::About::Folder, folder, None);
             self.extracting = Some(question);
@@ -317,6 +361,13 @@ impl Window {
 
     fn send_across(&mut self, is_move: bool, ctx: &egui::Context) {
         let place = self.other_place().flatten().map(Path::to_owned);
+        if let Some((picked, place)) = self.picked().zip(place.clone()) {
+            self.naming = None;
+            self.problems.clear();
+            self.hint = None;
+            self.take_out(picked, place, ctx);
+            return;
+        }
         let Some((chosen, place)) = self.chosen().zip(place) else { return };
         self.naming = None;
         self.problems.clear();

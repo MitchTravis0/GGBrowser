@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::files::*;
 use ggb_app::extracting::{About, Question};
+use ggb_app::folder::Browser;
 use ggb_app::jobs::{Outcome, Report};
 use ggb_app::unfinished;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod, encoder_options::AesEncoderOptions};
@@ -641,5 +643,141 @@ fn time_archives_of_other_programs() {
             assert!(apart < Duration::from_secs(3), "{}: the date is {apart:?} off", made.0);
         }
         clear(&folder.to(""));
+    }
+}
+
+/// What the window would show in an archive, all folders of it, and what is wrong with it.
+fn listed(archive: &Path) -> (BTreeMap<String, u64>, Option<String>) {
+    let browser = Browser::new(|| {});
+    let (mut found, mut problem) = (BTreeMap::new(), None);
+    let mut open = vec![archive.to_owned()];
+    while let Some(folder) = open.pop() {
+        browser.open(Some(folder.clone()));
+        let answer = browser.answer_within(Duration::from_secs(20)).unwrap();
+        assert!(answer.inside.is_some());
+        problem = problem.or(answer.error);
+        for row in 0..answer.found.len() {
+            let (about, path) = (answer.found.row(row), answer.found.path(row));
+            let name = path.strip_prefix(archive).unwrap().to_string_lossy().replace('\\', "/");
+            found.insert(name, about.size);
+            open.extend(about.is_dir.then_some(path));
+        }
+    }
+    (found, problem)
+}
+
+/// The same of a real folder.
+fn real(root: &Path) -> BTreeMap<String, u64> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(folder) = open.pop() {
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let data = entry.metadata().unwrap();
+            let name = entry.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            found.insert(name, if data.is_dir() { 0 } else { data.len() });
+            open.extend(data.is_dir().then(|| entry.path()));
+        }
+    }
+    found
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn lists_match_what_comes_out() {
+    let folder = Folder::new("lists");
+    let mut user = User::new(&folder);
+    // Some of these are made to do harm, or can't be names on every system.
+    let odd = [
+        ("a/one.txt", Is::File("one")),
+        ("./a//two.txt", Is::File("two")),
+        ("a/", Is::Folder),
+        ("../out.txt", Is::File("out")),
+        ("b/../../out.txt", Is::File("out")),
+        ("b/con", Is::File("con")),
+        ("b/what?.txt", Is::File("what")),
+        ("b/dot.", Is::File("dot")),
+        ("last/of/all/", Is::Folder),
+    ];
+    for (what, things) in [("plain", &PLAIN[..]), ("odd", &odd[..])] {
+        let packed = tar(things);
+        let archives = [
+            ("a.zip", zip(things, CompressionMethod::Deflated, None)),
+            ("b.7z", seven(things, None)),
+            ("c.tar", packed.clone()),
+            ("d.tar.gz", gzip(&packed)),
+            ("e.tbz2", bzip2(&packed)),
+            ("f.txz", xz(&packed)),
+            ("g.tar.zst", zstd::encode_all(&packed[..], 3).unwrap()),
+            // Its content is in the list as it says, encrypted or not.
+            ("h.zip", zip(things, CompressionMethod::Deflated, Some("secret"))),
+        ];
+        for (name, data) in archives {
+            let archive = folder.from(&format!("{what}-{name}"));
+            fs::write(&archive, data).unwrap();
+            let into = folder.to(&format!("{what}-{name}-out"));
+            fs::create_dir_all(&into).unwrap();
+            let report = extract(&mut user, std::slice::from_ref(&archive), Some(&into), |_| Some("secret".into()));
+            let (shown, problem) = listed(&archive);
+            // Several things get a folder of their own.
+            let root = if what == "odd" { report.done[0].clone() } else { into };
+            assert_eq!(shown, real(&root), "{what} {name}");
+            assert_eq!(problem.is_some(), what == "odd", "{name}: {problem:?}");
+        }
+    }
+    for (name, data) in [("note.txt.gz", gzip(b"some text")), ("note.txt.xz", xz(b"some text"))] {
+        fs::write(folder.from(name), data).unwrap();
+        assert_eq!(listed(&folder.from(name)).0, BTreeMap::from([("note.txt".into(), 9)]));
+    }
+    // What is no archive, or a broken one, says so.
+    let whole = zip(&PLAIN, CompressionMethod::Deflated, None);
+    for (name, data) in [("text.zip", &b"only text"[..]), ("empty.7z", b""), ("half.zip", &whole[..whole.len() / 2])] {
+        fs::write(folder.from(name), data).unwrap();
+        let (shown, problem) = listed(&folder.from(name));
+        assert!(shown.is_empty() && problem.is_some(), "{name}");
+    }
+    // The first part of a damaged tar is still there.
+    fs::write(folder.from("half.tar.gz"), &gzip(&tar(&PLAIN))[..60]).unwrap();
+    assert!(listed(&folder.from("half.tar.gz")).1.is_some());
+    // A file with something in it, the same file twice, and folders that nobody mentions.
+    let twice = [("x", Is::File("1")), ("x/y", Is::File("2")), ("z", Is::File("3")), ("z", Is::File("45"))];
+    fs::write(folder.from("twice.tar"), tar(&twice)).unwrap();
+    assert_eq!(listed(&folder.from("twice.tar")).0, BTreeMap::from([("x".into(), 1), ("z".into(), 1)]));
+    // A real folder with such a name is only a folder.
+    fs::create_dir_all(folder.from("real.zip/sub")).unwrap();
+    let browser = Browser::new(|| {});
+    browser.open(Some(folder.from("real.zip")));
+    let answer = browser.answer_within(Duration::from_secs(20)).unwrap();
+    assert!(answer.inside.is_none() && answer.error.is_none() && answer.found.len() == 1);
+}
+
+/// A folder for each of very many files, which a small archive can ask for, and the time for many real ones.
+#[test]
+#[ignore = "large and slow"]
+fn time_large_lists() {
+    let folder = Folder::new("large-lists");
+    let deep = "d/".repeat(150);
+    let mut tar =
+        tar::Builder::new(zstd::Encoder::new(File::create(folder.0.join("deep.tar.zst")).unwrap(), 1).unwrap());
+    for number in 0..100_000 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        tar.append_data(&mut header, format!("{number}/{deep}x"), &[][..]).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+    let mut zip = ZipWriter::new(std::io::BufWriter::new(File::create(folder.0.join("many.zip")).unwrap()));
+    for number in 0..200_000 {
+        zip.start_file(format!("folder {}/file {number}.txt", number % 1000), SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"some text").unwrap();
+    }
+    zip.finish().unwrap();
+    for name in ["deep.tar.zst", "many.zip"] {
+        let browser = Browser::new(|| {});
+        let start = Instant::now();
+        browser.open(Some(folder.0.join(name)));
+        let answer = browser.answer_within(Duration::from_secs(60)).unwrap();
+        let memory = ggb_app::process::memory() >> 20;
+        println!("{name}: {} in {:.2?}, {memory} MB, {:?}", answer.found.len(), start.elapsed(), answer.error);
+        // Leaving stops it.
+        drop(browser);
     }
 }

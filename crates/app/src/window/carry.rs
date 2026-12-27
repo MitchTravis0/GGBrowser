@@ -12,6 +12,8 @@ pub(super) struct Carry {
     chosen: Vec<Chosen>,
     load: Load,
     what: String,
+    /// If it is in an archive.
+    picked: Option<Picked>,
 }
 
 impl Window {
@@ -32,6 +34,10 @@ impl Window {
 
     /// Files can be dropped here.
     pub(super) fn target(&self, ui: &Ui, place: Rect, into: &Path) {
+        // Nothing can be put into an archive.
+        if self.inside().is_some_and(|inside| into.starts_with(&inside.archive.path)) {
+            return;
+        }
         let place = place.intersect(ui.clip_rect());
         if place.is_positive() {
             self.desk.borrow_mut().targets.push(Target { place, into: into.into() });
@@ -52,7 +58,9 @@ impl Window {
             self.hint = Some("Wait until the last action is finished.".into());
             return;
         }
-        let Some(chosen) = self.chosen().filter(|chosen| !chosen.is_empty()) else {
+        let picked = self.picked();
+        let chosen = if picked.is_some() { self.listed() } else { self.chosen() };
+        let Some(chosen) = chosen.filter(|chosen| !chosen.is_empty()) else {
             self.hint = Some(self.not_here("moved"));
             return;
         };
@@ -61,7 +69,7 @@ impl Window {
             [one] => format!("“{}”", name_of(&one.path)),
             more => things(more.len()),
         };
-        self.carry = Some(Carry { chosen, load, what });
+        self.carry = Some(Carry { chosen, load, what, picked });
     }
 
     /// Escape, before it means something for the list.
@@ -126,13 +134,18 @@ impl Window {
         }
         let target = at.and_then(|at| self.desk.borrow().target(at).cloned());
         let into = target.and_then(|target| {
-            let is_move = carry.load.drop_into(&target.into, wish(keys.command, keys.shift), true, true)?;
+            let can_move = carry.picked.is_none();
+            let wish = wish(keys.command, keys.shift).filter(|_| can_move);
+            let is_move = carry.load.drop_into(&target.into, wish, true, can_move)?;
             Some((target, is_move))
         });
         if !is_down {
             if let Some((target, is_move)) = into {
                 self.prepare(&target.into);
-                self.actions.copy(carry.chosen, target.into, is_move, ui.ctx());
+                match carry.picked {
+                    Some(picked) => self.take_out(picked, target.into, ui.ctx()),
+                    None => self.actions.copy(carry.chosen, target.into, is_move, ui.ctx()),
+                }
             }
             return;
         }
@@ -172,6 +185,11 @@ impl Window {
             return;
         }
         let Some((carry, outside)) = self.carry.as_ref().zip(self.outside.as_ref()) else { return };
+        if carry.picked.is_some() {
+            self.carry = None;
+            self.hint = Some("Extract it to a folder first. Other programs can't look into the archive.".into());
+            return;
+        }
         let paths: Vec<_> = carry.chosen.iter().map(|one| one.path.clone()).collect();
         if !paths.iter().all(|path| clipboard::is_plain(path)) {
             self.carry = None;

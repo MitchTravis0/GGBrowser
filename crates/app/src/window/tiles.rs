@@ -48,7 +48,7 @@ impl Window {
             draw_focus(ui, place);
         }
         let space = Rect::from_min_max(place.min + vec2(8.0, 8.0), pos2(place.right() - 8.0, place.bottom() - 32.0));
-        let content = (!about.is_dir && pictures::has_content(&about.name)).then(|| {
+        let content = (!about.is_dir && answer.inside.is_none() && pictures::has_content(&about.name)).then(|| {
             let (size, modified) = about.version;
             self.pictures.borrow_mut().get(Wish { path: answer.found.path(row), size, modified, side: SMALL })
         });
@@ -102,7 +102,7 @@ impl Window {
         ScrollArea::vertical().id_salt("panel").auto_shrink(false).show(ui, |ui| {
             let (space, _) = ui.allocate_exact_size(vec2(ui.available_width(), 210.0), Sense::hover());
             ui.painter().rect_filled(space, 10.0, colors.side);
-            let content = (!about.is_dir && pictures::has_content(&about.name)).then(|| {
+            let content = (!about.is_dir && answer.inside.is_none() && pictures::has_content(&about.name)).then(|| {
                 let (size, modified) = about.version;
                 self.pictures.borrow_mut().get(Wish { path: path.clone(), size, modified, side: LARGE })
             });

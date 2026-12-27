@@ -10,6 +10,7 @@ use ggb_service::protocol::Results;
 
 use crate::folder::{self, Entry};
 use crate::icons::{self, Icon};
+use crate::inside::Contents;
 use crate::space::Space;
 use crate::text;
 
@@ -143,6 +144,8 @@ pub struct Answer {
     /// Why the text can't be searched for.
     pub error: Option<String>,
     pub time: Duration,
+    /// The archive that the open folder is in.
+    pub inside: Option<Arc<Contents>>,
 }
 
 /// In the order that was asked for.
@@ -282,9 +285,19 @@ struct Shared {
     /// Whether there is no service. Unknown at first.
     is_missing: Mutex<Option<bool>>,
     ready: Box<dyn Fn() + Send + Sync>,
+    /// Tells the running search in an archive that it is no longer wanted.
+    in_archive: Mutex<Arc<AtomicBool>>,
 }
 
 impl Shared {
+    /// Returns what stops the next one.
+    fn stop_in_archive(&self) -> Arc<AtomicBool> {
+        let mut now = self.in_archive.lock().unwrap();
+        now.store(true, Ordering::Relaxed);
+        *now = Arc::default();
+        now.clone()
+    }
+
     /// Waits for the next search. After `pause` it gives up, but if `only_in_front`, then not while the window is
     /// in the background.
     fn next(&self, pause: Option<Duration>, only_in_front: bool) -> Option<Wanted> {
@@ -311,11 +324,27 @@ impl Shared {
 
     fn sum(&self, wanted: &Wanted, space: Arc<Space>, time: Duration) {
         let (total, rows) = (space.total().1, space.rows());
-        self.answer(Answer { wanted: wanted.clone(), found: Found::InSpace(space), total, rows, error: None, time });
+        self.answer(Answer {
+            wanted: wanted.clone(),
+            found: Found::InSpace(space),
+            total,
+            rows,
+            error: None,
+            time,
+            inside: None,
+        });
     }
 
     fn refuse(&self, wanted: Wanted, error: String, time: Duration) {
-        self.answer(Answer { wanted, found: Found::Nothing, total: 0, rows: 0, error: Some(error), time });
+        self.answer(Answer {
+            wanted,
+            found: Found::Nothing,
+            total: 0,
+            rows: 0,
+            error: Some(error),
+            time,
+            inside: None,
+        });
     }
 
     fn missing(&self, is_missing: bool) {
@@ -344,6 +373,7 @@ impl Searcher {
             changed: Condvar::new(),
             cancel: AtomicBool::new(false),
             in_front: AtomicBool::new(true),
+            in_archive: Mutex::default(),
             answer: Mutex::default(),
             notice: Mutex::default(),
             is_missing: Mutex::default(),
@@ -362,11 +392,40 @@ impl Searcher {
 
     /// Searches for this instead of whatever is running or waiting. Nothing if it is empty.
     pub fn ask(&self, new: Wanted) {
+        self.0.stop_in_archive();
         let mut wanted = self.0.wanted.lock().unwrap();
         *wanted = Some(new);
         // While locked, so that it can't hit this search.
         self.0.cancel.store(true, Ordering::Relaxed);
         self.0.changed.notify_one();
+    }
+
+    /// The same in an archive, which the service knows nothing about.
+    pub(crate) fn ask_inside(&self, contents: Arc<Contents>, wanted: Wanted) {
+        // Whatever the service is doing is no longer wanted.
+        self.ask(Wanted::default());
+        let is_old = self.0.stop_in_archive();
+        let shared = self.0.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = wanted.query_in(None).parse::<Query>().map_err(|error| error.to_string()).and_then(|query| {
+                let place = wanted.place.as_deref().unwrap_or(Path::new(""));
+                let index = contents.index(place).ok_or("There is too much in this archive to search in it.")?;
+                Ok(index.search(&query.sorted(wanted.order), MOST_FROM_FILE, &is_old).map(|results| (index, results)))
+            });
+            let (found, total, error) = match result {
+                Ok(Some((index, results))) => (Found::InFile(index, results.ids), results.total, None),
+                Ok(None) => return,
+                Err(error) => (Found::Nothing, 0, Some(error)),
+            };
+            let (rows, time) = (found.len(), start.elapsed());
+            // Locked, so that it can't come after the answer to a newer search.
+            let _now = shared.in_archive.lock().unwrap();
+            if !is_old.load(Ordering::Relaxed) {
+                let total = total as u64;
+                shared.answer(Answer { wanted, found, total, rows, error, time, inside: Some(contents) });
+            }
+        });
     }
 
     pub fn set_in_front(&self, in_front: bool) {
@@ -438,6 +497,7 @@ fn search_index(index: &Arc<Index>, wanted: &Wanted, text: &str, before: Duratio
             rows: results.total.min(MOST_FROM_FILE),
             error: None,
             time: before + start.elapsed(),
+            inside: None,
         });
         if results.total <= limit {
             break;
@@ -626,7 +686,7 @@ mod service {
             Reply::Refused(error) => {
                 shared.notice(None);
                 let (wanted, error) = (wanted.clone(), Some(error));
-                shared.answer(Answer { wanted, found: Found::Nothing, total: 0, rows: 0, error, time });
+                shared.answer(Answer { wanted, found: Found::Nothing, total: 0, rows: 0, error, time, inside: None });
                 // The same text would be refused again.
                 return Ok(Pause { time: None, only_in_front: true });
             }
@@ -649,6 +709,7 @@ mod service {
             shared.answer(Answer {
                 wanted: wanted.clone(),
                 found: Found::Real(results.clone()),
+                inside: None,
                 total: results.total,
                 // The service stops earlier if paths are very long.
                 rows: if limit == FIRST {

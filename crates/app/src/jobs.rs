@@ -11,10 +11,12 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::actions::{self, Identity, Problem, Renamed, TRASH, system};
-use crate::archive::{self, Stop};
+use crate::archive::{self, Only, Stop};
 use crate::copy::{self, Made, Moved};
 use crate::destroy;
-use crate::extracting::{self, About};
+use crate::extracting::{self, About, Then};
+use crate::folder::literal;
+use crate::inside;
 use crate::pack::{self, Order};
 use crate::packing;
 use crate::question::Question;
@@ -55,6 +57,8 @@ pub enum Outcome {
     /// Some names are taken.
     Asks(Question),
     Extracted(Report),
+    /// A copy of a file in an archive, to open it.
+    Unpacked(Report),
     /// Where to, or the password.
     AsksToExtract(extracting::Question),
     Packed(Report),
@@ -343,7 +347,8 @@ impl Actions {
             return;
         }
         let lists = self.lists.clone();
-        self.start(ctx, "Extracting".into(), move |progress, show| extract(question, lists, progress, show));
+        let what = if question.then == Then::Open { "Getting the file out of the archive" } else { "Extracting" };
+        self.start(ctx, what.into(), move |progress, show| extract(question, lists, progress, show));
     }
 
     /// Makes an archive.
@@ -604,19 +609,35 @@ fn extract(
     progress: &Progress,
     show: &dyn Fn(),
 ) -> Message {
+    let is_copy = question.then == Then::Open;
+    if is_copy && question.into.is_none() {
+        let copies = lists.as_ref().map(|lists| lists.join(inside::COPIES)).ok_or(std::io::ErrorKind::NotFound.into());
+        match copies.and_then(|copies| inside::new_copy(&copies)) {
+            Ok(folder) => question.into = Some(folder),
+            Err(error) => {
+                let problems = vec![format!("The app can't write its own files: {error}")];
+                return (Outcome::Unpacked(Report { problems, ..Report::default() }), None);
+            }
+        }
+    }
     while let Some(one) = question.archives.first() {
         if progress.is_stopped() {
             break;
         }
         let into = question.into.clone().or_else(|| Some(one.path.parent()?.to_owned())).unwrap_or_default();
-        match archive::extract(one, &into, &question.password, lists.as_deref(), progress, show) {
+        if question.password.is_empty() {
+            question.password = question.known.password(&one.path);
+        }
+        let only = question.only.clone().map(Only::new);
+        match archive::extract(one, &into, &question.password, only, lists.as_deref(), progress, show) {
             Ok((made, problems)) => {
+                question.known.remember(&one.path, &question.password);
                 question.report.done.extend(made.iter().filter(|made| made.is_top()).map(|made| made.path.clone()));
                 question.made.extend(made);
                 question.report.problems.extend(problems);
             }
             Err(Stop::Cancelled) => break,
-            Err(Stop::NoFolder) if question.into.is_some() => {
+            Err(Stop::NoFolder) if question.into.is_some() && !is_copy => {
                 let problem = "This folder doesn't exist.".into();
                 question.ask(About::Folder, into.to_string_lossy().into_owned(), Some(problem));
                 return (Outcome::AsksToExtract(question), None);
@@ -638,6 +659,17 @@ fn extract(
     }
     let extracting::Question { archives, made, mut report, .. } = question;
     report.left = archives.len();
+    if is_copy {
+        // Programs say then that they can't save it here, instead of losing the changes with the copy.
+        for file in &report.done {
+            let _ = std::fs::metadata(literal(file)).and_then(|data| {
+                let mut rights = data.permissions();
+                rights.set_readonly(true);
+                std::fs::set_permissions(literal(file), rights)
+            });
+        }
+        return (Outcome::Unpacked(report), None);
+    }
     (Outcome::Extracted(report), (!made.is_empty()).then(|| copied(made)))
 }
 

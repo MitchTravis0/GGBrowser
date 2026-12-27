@@ -201,6 +201,11 @@ impl IndexBuilder {
         Ok(id)
     }
 
+    /// Leaves an entry out of all searches. It still counts for the paths of what is in it.
+    pub fn hide(&mut self, id: u32) {
+        self.index.flags[id as usize] |= GONE;
+    }
+
     /// Finishes the index. Also returns how many entries had a missing, non-folder or looping
     /// parent; those are kept, but detached so that they have no parent.
     pub fn finish(mut self) -> Result<(Index, usize), BuildError> {

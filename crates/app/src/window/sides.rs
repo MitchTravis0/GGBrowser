@@ -32,9 +32,9 @@ pub(super) struct Side {
 }
 
 impl Side {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(archives: Arc<Archives>, ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
-        let browser = Browser::new(move || ctx.request_repaint());
+        let browser = Browser::with(archives, move || ctx.request_repaint());
         browser.sort(Order::new(By::Name, false));
         Self {
             text: String::new(),
@@ -64,6 +64,13 @@ impl Side {
 
     pub(super) fn place(&self) -> Option<&Path> {
         self.place.as_deref()
+    }
+
+    pub(super) fn may_be_inside(&self) -> bool {
+        match &self.folder {
+            Some(folder) => folder.inside.is_some(),
+            None => self.place.as_deref().is_some_and(inside::may_be_inside),
+        }
     }
 }
 
@@ -130,7 +137,7 @@ impl Window {
         self.hint = None;
         self.is_typing = false;
         self.leave_text(&self.ctx.clone());
-        self.searcher.ask(self.asked.clone());
+        self.send_search();
         self.ctx.request_repaint();
     }
 
@@ -148,7 +155,7 @@ impl Window {
         }
         // The new one begins in the same folder, and the old one stays where it was.
         let kept = Kept::at(self.place.clone(), self.folder_order);
-        self.other = Some(Side::new(&self.ctx));
+        self.other = Some(Side::new(self.archives.clone(), &self.ctx));
         self.with_other(|window| window.restore(kept));
     }
 
@@ -166,7 +173,7 @@ impl Window {
         self.go(kept.spot);
         if !self.is_quiet {
             // Also if the text is the same as in the tab before, because that one's results are gone.
-            self.searcher.ask(self.asked.clone());
+            self.send_search();
         }
     }
 
@@ -184,7 +191,7 @@ impl Window {
         match other {
             Some(kept) => {
                 if self.other.is_none() {
-                    self.other = Some(Side::new(&self.ctx));
+                    self.other = Some(Side::new(self.archives.clone(), &self.ctx));
                 }
                 self.with_other(|window| window.restore(kept));
             }
@@ -238,7 +245,7 @@ impl Window {
             other.browser.open(other.place.clone());
         }
         if self.asked.is_space() && !self.is_quiet {
-            self.searcher.ask(self.asked.clone());
+            self.send_search();
         }
     }
 

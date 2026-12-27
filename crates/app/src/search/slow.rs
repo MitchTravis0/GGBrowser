@@ -140,6 +140,7 @@ mod tests {
             changed: Condvar::default(),
             cancel: AtomicBool::default(),
             in_front: AtomicBool::new(true),
+            in_archive: Mutex::default(),
             answer: Mutex::default(),
             notice: Mutex::default(),
             is_missing: Mutex::default(),

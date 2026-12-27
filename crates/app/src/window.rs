@@ -19,6 +19,7 @@ use eframe::egui::{
 use ggb_core::{By, Order, fold_char};
 
 use crate::actions::{Problem, TRASH};
+use crate::archive;
 use crate::clipboard::{self, Clipboard, Content, Files};
 use crate::destroy;
 use crate::drag::{Desk, Outside};
@@ -26,6 +27,7 @@ use crate::drives::{Drive, Drives};
 use crate::extracting;
 use crate::folder::{self, Browser};
 use crate::icons::{self, Icon};
+use crate::inside::{self, Archives};
 use crate::jobs::{Actions, Outcome, Report};
 use crate::measure::{Kind, Measure};
 use crate::open::{self, Owner};
@@ -47,6 +49,7 @@ use crate::{process, text};
 mod carry;
 mod commands;
 mod filters;
+mod look;
 mod sides;
 mod space;
 mod tiles;
@@ -56,6 +59,8 @@ mod welcome;
 use carry::Carry;
 pub use commands::Do;
 use commands::Finder;
+use extracting::Then;
+use look::Picked;
 use sides::{Side, Tab};
 
 pub const ROW: f32 = 34.0;
@@ -169,6 +174,8 @@ pub struct Window {
     searcher: Searcher,
     browser: Browser,
     drives: Drives,
+    /// What is known about archives, for both sides and all tabs.
+    archives: Arc<Archives>,
     settings: Settings,
     /// Whether the window is wide enough for it.
     has_sidebar: bool,
@@ -273,6 +280,8 @@ struct ToCopy {
     is_move: bool,
     /// Of the clipboard.
     number: u32,
+    /// If it is in an archive.
+    picked: Option<Picked>,
 }
 
 impl Window {
@@ -289,7 +298,11 @@ impl Window {
         let (for_search, for_folder) = (ctx.clone(), ctx.clone());
         let source = options.source.unwrap_or_else(|| Source::Service(SERVICE.into()));
         let lists = options.lists.or_else(unfinished::folder);
-        let browser = Browser::new(move || for_folder.request_repaint());
+        if let Some(copies) = lists.as_ref().map(|lists| lists.join(inside::COPIES)) {
+            std::thread::spawn(move || inside::remove_old_copies(&copies));
+        }
+        let archives: Arc<Archives> = Arc::default();
+        let browser = Browser::with(archives.clone(), move || for_folder.request_repaint());
         browser.sort(Order::new(By::Name, false));
         browser.open(options.folder.clone());
         Self {
@@ -304,6 +317,7 @@ impl Window {
             searcher: Searcher::start(source, move || for_search.request_repaint()),
             browser,
             drives: Drives::new(move || for_drives.request_repaint()),
+            archives,
             settings,
             has_sidebar: false,
             answer: None,
@@ -417,8 +431,8 @@ impl Window {
             self.back.push(here);
             self.forward.clear();
         }
-        // From a list of what takes space to the next one, but from a search to the files.
-        let space = here_is_space;
+        // From a list of what takes space to the next one, but from a search to the files. In an archive there is none.
+        let space = here_is_space && !place.as_deref().is_some_and(inside::may_be_inside);
         self.go(Spot { wanted: Wanted { place, space, ..Wanted::default() }, selected: None, scroll: 0.0 });
         self.seek = select.map(|path| Seek { path, reveal: true });
         self.seek_in_loaded();
@@ -494,9 +508,7 @@ impl Window {
         self.asked_at = Instant::now();
         self.open_best = false;
         self.hint = None;
-        if !self.is_quiet {
-            self.searcher.ask(wanted);
-        }
+        self.send_search();
     }
 
     /// Sorts by this, or turns the order around if it already is. A search goes back to the best after that.
@@ -530,25 +542,34 @@ impl Window {
         self.seek = self.selection.one().and_then(|_| self.selected()).map(|path| Seek { path, reveal: true });
         self.scroll_to = None;
         self.is_resorted = true;
-        if is_search && !self.is_quiet {
-            self.searcher.ask(self.asked.clone());
+        if is_search {
+            self.send_search();
         }
     }
 
     fn open_row(&mut self, row: usize, ctx: &egui::Context) {
         let Some(found) = self.shown().map(|answer| &answer.found).filter(|found| row < found.len()) else { return };
-        if found.row(row).is_dir {
-            let path = found.path(row);
+        let (about, path) = (found.row(row), found.path(row));
+        let is_inside = self.may_be_inside();
+        if about.is_dir || !is_inside && archive::is_archive(&about.name) {
             self.open(Some(path), None);
+            return;
+        }
+        self.selection.only(row);
+        if is_inside {
+            self.open_from_archive(&path, ctx);
         } else {
-            let file = found.path(row);
-            self.selection.only(row);
-            self.open_file(file, ctx);
+            self.open_file(path, ctx);
         }
     }
 
     /// On its own thread, because Windows may ask something first, and some programs start slowly.
     fn open_file(&mut self, file: PathBuf, ctx: &egui::Context) {
+        self.open_with_system(file, false, ctx);
+    }
+
+    /// A copy comes from an archive.
+    fn open_with_system(&mut self, file: PathBuf, is_copy: bool, ctx: &egui::Context) {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let before = format!("Opening {name}…");
         self.hint = Some(before.clone());
@@ -559,7 +580,9 @@ impl Window {
             let after = match opener(&file, owner) {
                 Ok(agreed) => {
                     is_open = agreed;
-                    None
+                    (is_copy && agreed).then(|| {
+                        format!("Opened a read-only copy of “{name}”. Changes to it don't go into the archive.")
+                    })
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     Some(format!("{name} doesn't exist any more."))
@@ -567,7 +590,7 @@ impl Window {
                 Err(error) => Some(format!("Can't open {name}: {error}")),
             };
             // Fails if the window was closed meanwhile.
-            let _ = done.send(Opened { before, after, file: is_open.then_some(file) });
+            let _ = done.send(Opened { before, after, file: (is_open && !is_copy).then_some(file) });
             ctx.request_repaint();
         });
     }
@@ -580,6 +603,10 @@ impl Window {
             return;
         }
         let Some((answer, row)) = self.shown().zip(self.selection.one()) else { return };
+        if self.may_be_inside() {
+            self.hint = Some(self.not_here("renamed"));
+            return;
+        }
         let (path, is_dir) = (answer.found.path(row), answer.found.row(row).is_dir);
         if answer.found.is_top() || path.parent().is_none() {
             self.hint = Some(self.not_here("renamed"));
@@ -603,6 +630,9 @@ impl Window {
 
     /// Why something doesn't work in Home.
     fn not_here(&self, what: &str) -> String {
+        if self.may_be_inside() {
+            return format!("Things in an archive can't be {what}. Extract them first.");
+        }
         let is_file = |row: usize| self.shown().is_some_and(|answer| !answer.found.row(row).is_dir);
         if self.selection.rows().any(is_file) {
             return "Press Ctrl+Enter to go to the folder of the file first.".into();
@@ -706,6 +736,7 @@ impl Window {
             }
             Outcome::AsksToExtract(question) => self.extracting = Some(question),
             Outcome::Extracted(report) => self.extracted(report),
+            Outcome::Unpacked(report) => self.unpacked(report, &self.ctx.clone()),
             Outcome::AsksToPack(question) => self.packing = Some(question),
             Outcome::Packed(report) => self.packed(report),
             Outcome::Copied(report) => self.copied(report, false),
@@ -762,7 +793,18 @@ impl Window {
         let Some(mut question) = self.extracting.take() else { return };
         match question.show(ctx, &self.picker) {
             extracting::Choice::None => self.extracting = Some(question),
+            extracting::Choice::Go if question.then == Then::Look => {
+                self.archives.remember(&question.archives[0].path, &question.password);
+                self.hint = None;
+                self.refresh();
+            }
             extracting::Choice::Go => self.actions.extract(question, ctx),
+            extracting::Choice::Cancel if question.then == Then::Look => {
+                self.hint = Some("Press F5 to type the password.".into());
+            }
+            extracting::Choice::Cancel if question.then == Then::Open => {
+                self.hint = Some("Nothing was opened.".into());
+            }
             extracting::Choice::Cancel => match self.actions.leave_archives(question) {
                 Some(report) => self.extracted(report),
                 None => self.hint = Some("Nothing was extracted.".into()),
@@ -908,8 +950,13 @@ impl Window {
         self.problems = if problems.len() > 1 { problems } else { Vec::new() };
     }
 
-    /// What is selected, or nothing if there is a drive in it.
+    /// What is selected, or nothing if it can't be changed: drives, and what is in an archive.
     fn chosen(&self) -> Option<Vec<Chosen>> {
+        if self.may_be_inside() { None } else { self.listed() }
+    }
+
+    /// The same, also in an archive.
+    fn listed(&self) -> Option<Vec<Chosen>> {
         let answer = self.shown()?;
         let chosen: Vec<_> = self
             .selection
@@ -938,7 +985,8 @@ impl Window {
     /// Remembers what is selected, to copy or move it somewhere. The paths also go to the clipboard, as text for other programs.
     /// That also shows later whether something else was copied since.
     fn remember(&mut self, is_move: bool, ctx: &egui::Context) {
-        let Some(chosen) = self.chosen() else {
+        let picked = if is_move { None } else { self.picked() };
+        let Some(chosen) = (if picked.is_some() { self.listed() } else { self.chosen() }) else {
             self.hint = Some(self.not_here(if is_move { "moved" } else { "copied" }));
             return;
         };
@@ -948,7 +996,8 @@ impl Window {
         let mut place = "a folder";
         if let Some(clipboard) = &self.clipboard {
             let files = Files { paths: chosen.iter().map(|one| one.path.clone()).collect(), is_move };
-            let is_plain = files.paths.iter().all(|path| clipboard::is_plain(path));
+            // Other programs can't read them in an archive.
+            let is_plain = picked.is_none() && files.paths.iter().all(|path| clipboard::is_plain(path));
             match clipboard.write(&paths, is_plain.then_some(&files)) {
                 Ok(new) => number = new,
                 Err(error) => {
@@ -969,7 +1018,7 @@ impl Window {
         };
         let verb = if is_move { "move" } else { "copy" };
         self.hint = Some(format!("Ready to {verb} {what}. Open {place} and press Ctrl+V."));
-        self.to_copy = Some(ToCopy { paths, chosen, is_move, number });
+        self.to_copy = Some(ToCopy { paths, chosen, is_move, number, picked });
     }
 
     /// Copies or moves what was remembered into the open folder, or these files that another program put on the clipboard.
@@ -1002,6 +1051,8 @@ impl Window {
         let verb = if is_move { "move" } else { "copy" };
         if self.asked.is_search() || !self.text.is_empty() {
             self.hint = Some(format!("Empty the search box first. The {verb} goes into the open folder."));
+        } else if self.may_be_inside() {
+            self.hint = Some("Files can't be added to an archive yet.".into());
         } else if let Some(place) = self.place.clone() {
             self.naming = None;
             self.problems.clear();
@@ -1010,6 +1061,7 @@ impl Window {
             self.target = Some(place.clone());
             match (other, &self.to_copy) {
                 (Some((files, _)), _) => self.actions.copy_paths(files.paths, place, is_move, ctx),
+                (None, Some(ToCopy { picked: Some(picked), .. })) => self.take_out(picked.clone(), place, ctx),
                 (None, Some(own)) => self.actions.copy(own.chosen.clone(), place, is_move, ctx),
                 (None, None) => {}
             }
@@ -1566,7 +1618,7 @@ impl Window {
         ui.add_space(2.0);
         let is_pinned = self.place.as_deref().is_some_and(|place| self.settings.is_pinned(place));
         let (icon, name) = if is_pinned { (Icon::Minus, "Unpin this folder") } else { (Icon::Plus, "Pin this folder") };
-        ui.add_enabled_ui(self.place.is_some(), |ui| {
+        ui.add_enabled_ui(self.can(Do::Pin), |ui| {
             if side_row(ui, icon, name, false, "pin").on_hover_text("Ctrl+D").clicked() {
                 self.pin_or_unpin();
             }
@@ -1639,7 +1691,7 @@ impl Window {
         }
         let is_search = self.asked.is_asked();
         // Without a search the service only matters where one is likely to start.
-        let notice = self.searcher.notice().filter(|_| is_search || self.place.is_none());
+        let notice = self.searcher.notice().filter(|_| (is_search || self.place.is_none()) && !self.may_be_inside());
         let waiting = self.shown().is_none_or(|answer| answer.wanted != self.asked && is_search);
         let mut line = match self.shown() {
             _ if waiting && (!is_search || notice.is_none()) => match (self.asked_at.elapsed() < SLOW, is_search) {
@@ -1816,7 +1868,7 @@ impl Window {
                 node.set_live(if is_working { Live::Off } else { Live::Polite });
             });
             if hints > 0.0 {
-                key_hints(ui);
+                key_hints(ui, self.may_be_inside());
             }
         });
     }
@@ -1873,6 +1925,7 @@ impl Window {
             self.add_recent(&mut folder);
             let is_shown = !self.asked.is_asked();
             let old = self.folder.replace(folder);
+            self.look_inside(old.as_ref());
             if is_shown {
                 self.keep_selection(old);
             }
@@ -2369,10 +2422,14 @@ fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, name: &str, ke
 }
 
 /// What the keys do with the selected thing.
-fn key_hints(ui: &mut Ui) {
+fn key_hints(ui: &mut Ui, is_inside: bool) {
     let colors = palette(ui);
     let mut job = LayoutJob::default();
-    for (at, (key, what)) in [("Enter", "open"), ("F2", "rename"), ("Del", "delete")].into_iter().enumerate() {
+    let last = if is_inside { ("Ctrl+C", "copy out") } else { ("Del", "delete") };
+    let keys = [("Enter", "open"), ("F2", "rename"), last];
+    // Nothing in an archive can be renamed.
+    let keys = keys.into_iter().filter(|(key, _)| !is_inside || *key != "F2");
+    for (at, (key, what)) in keys.enumerate() {
         let format = |color| egui::TextFormat { font_id: FontId::proportional(12.5), color, ..Default::default() };
         job.append(key, if at > 0 { 16.0 } else { 0.0 }, format(colors.ink));
         job.append(what, 5.0, format(colors.muted));

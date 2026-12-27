@@ -97,6 +97,10 @@ impl User {
     }
 
     fn with_source(folder: Option<PathBuf>, source: Source) -> Self {
+        Self::with(folder, source, None)
+    }
+
+    fn with(folder: Option<PathBuf>, source: Source, clipboard: Option<Rc<dyn Clipboard>>) -> Self {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let list = opened.clone();
         let opener = move |file: &Path, _| {
@@ -112,6 +116,7 @@ impl User {
                 folder,
                 opener: Some(Arc::new(opener)),
                 lists: Some(lists),
+                clipboard,
                 ..Options::default()
             },
             &ctx,
@@ -3474,6 +3479,12 @@ fn compressing() {
     user.press(Key::Z, CTRL);
     user.finish("Moved “photos.zip” to the");
     assert!(!right.join("photos.zip").exists());
+    // The rows below it move up then.
+    user.wait("the shorter list", |window| {
+        window
+            .shown()
+            .is_some_and(|answer| (0..answer.found.len()).all(|row| answer.found.row(row).name != "photos.zip"))
+    });
 
     // Everything else, only with the keyboard. First with mistakes.
     user.click_text("report.txt");
@@ -3516,4 +3527,230 @@ fn compressing() {
     user.frame(vec![]);
     user.press(Key::Escape, NONE);
     assert!(user.window.packing().is_none() && user.window.status() == "No archive was made.");
+}
+
+fn write_seven(path: &Path, password: &str) {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+
+    let mut seven = ArchiveWriter::create(path).unwrap();
+    seven.set_content_methods(vec![AesEncoderOptions::new(password.into()).into(), EncoderMethod::LZMA2.into()]);
+    for name in ["one.txt", "sub/two.txt"] {
+        seven.push_archive_entry(ArchiveEntry::new_file(name), Some(name.as_bytes())).unwrap();
+    }
+    seven.finish().unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn looking_into_archives() {
+    let (folder, left, right) = two_places("inside");
+    let archive = right.join("open.zip");
+    fs::write(&archive, small_zip(None)).unwrap();
+    let before = fs::read(&archive).unwrap();
+    let clipboard = Rc::new(Shared::default());
+    let source = Source::Service(r"\\.\pipe\ggbrowser-not-there".into());
+    let mut user = User::with(Some(right.clone()), source, Some(clipboard.clone()));
+    let ctx = user.ctx.clone();
+    // Pasting files reads the clipboard before the window gets the keys.
+    let paste = |user: &mut User| {
+        for pressed in [true, false] {
+            let events = vec![Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: CTRL }];
+            let mut input = RawInput { focused: true, events, ..RawInput::default() };
+            eframe::App::raw_input_hook(&mut user.window, &user.ctx.clone(), &mut input);
+            user.frame(input.events);
+        }
+    };
+    let is_at = |window: &Window, place: &Path| window.place() == Some(place) && window.shown().is_some();
+
+    // In with Enter, down with a double click's worth of keys, and out again.
+    user.wait("the archive", |window| window.shown().is_some_and(|answer| answer.found.len() == 1));
+    user.click_text("open.zip");
+    assert!(user.window.can(Do::OpenOutside) && user.window.can(Do::Rename));
+    user.press(Key::Enter, NONE);
+    user.wait("its content", |window| is_at(window, &archive));
+    assert_eq!(user.names(), ["sub", "one.txt"]);
+    assert_eq!(user.window.status(), "1 folder, 1 file");
+    user.click_text("sub");
+    user.press(Key::Enter, NONE);
+    user.wait("the folder in it", |window| is_at(window, &archive.join("sub")));
+    assert_eq!(user.names(), ["two.txt"]);
+    user.press(Key::ArrowUp, Modifiers::ALT);
+    user.wait("the archive", |window| is_at(window, &archive) && window.selected() == Some(archive.join("sub")));
+
+    // Nothing in it can be changed, by any key.
+    user.click_text("one.txt");
+    for action in
+        [Do::Cut, Do::Delete, Do::DeleteForGood, Do::Rename, Do::NewFolder, Do::Paste, Do::Compress, Do::Space]
+    {
+        assert!(!user.window.can(action), "{action:?}");
+    }
+    user.press(Key::Delete, NONE);
+    assert_eq!(user.window.status(), "Things in an archive can't be deleted. Extract them first.");
+    user.press(Key::Delete, SHIFT);
+    user.press(Key::F2, NONE);
+    assert_eq!(user.window.status(), "Things in an archive can't be renamed. Extract them first.");
+    user.frame(vec![Event::Cut]);
+    assert_eq!(user.window.status(), "Things in an archive can't be moved. Extract them first.");
+    clipboard.put(&[left.join("a.txt")], false);
+    paste(&mut user);
+    assert_eq!(user.window.status(), "Files can't be added to an archive yet.");
+    for (key, modifiers) in [(Key::F7, NONE), (Key::D, CTRL), (Key::N, CTRL | SHIFT)] {
+        user.press(key, modifiers);
+        assert_eq!(user.window.status(), "This doesn't work in an archive. Extract it first.", "{key:?}");
+    }
+    let list = pos2(500.0, 500.0);
+    assert!(user.window.desk().borrow().target(list).is_none());
+
+    // Opens a copy that can't be written to, with the folder of its own.
+    user.click_text("one.txt");
+    user.press(Key::Enter, NONE);
+    user.finish("Opened a read-only copy of “one.txt”.");
+    let copy = user.opened.lock().unwrap().pop().unwrap();
+    assert!(copy.ends_with("one.txt") && !copy.starts_with(&folder.0));
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "one.txt");
+    assert!(fs::metadata(&copy).unwrap().permissions().readonly());
+    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+
+    // Searches in it, without any service.
+    user.type_text("two");
+    user.wait("a result", |window| window.answer.as_ref().is_some_and(|one| one.total == 1));
+    assert_eq!(user.window.all_selected().len(), 0);
+    user.press(Key::ArrowDown, NONE);
+    assert_eq!(user.window.selected(), Some(archive.join("sub").join("two.txt")));
+    // Copied from there, and pasted into a real folder, twice.
+    user.frame(vec![Event::Copy]);
+    user.press(Key::Escape, NONE);
+    user.window.open(Some(left.clone()), None);
+    user.settle();
+    for name in ["two.txt", "two (2).txt"] {
+        paste(&mut user);
+        user.finish(&format!("Extracted “{name}” here."));
+        assert_eq!(fs::read_to_string(left.join(name)).unwrap(), "sub/two.txt");
+    }
+    user.press(Key::Z, CTRL);
+    user.finish("Moved “two (2).txt” to the");
+    assert!(!left.join("two (2).txt").exists() && left.join("two.txt").exists());
+
+    // Several at once, to a folder that is asked for. They don't get a folder around them.
+    user.window.open(Some(archive.clone()), None);
+    user.wait("the archive", |window| is_at(window, &archive));
+    user.press(Key::A, CTRL);
+    user.window.run(Do::ExtractTo, &ctx);
+    user.frame(vec![]);
+    user.frame(vec![]);
+    assert_eq!(user.window.extracting().unwrap().text, right.to_str().unwrap());
+    user.press(Key::Enter, NONE);
+    user.finish("Extracted 2 things to “right”.");
+    assert_eq!(fs::read_to_string(right.join("sub/two.txt")).unwrap(), "sub/two.txt");
+    assert!(right.join("one.txt").exists() && fs::read_dir(&right).unwrap().count() == 3);
+    user.press(Key::Z, CTRL);
+    user.finish("Moved 2 things to the");
+    assert_eq!(fs::read_dir(&right).unwrap().count(), 1);
+
+    // Dragged to the other side.
+    user.press(Key::F4, NONE);
+    user.settle();
+    user.press(Key::F6, NONE);
+    user.settle();
+    user.window.open(Some(right.clone()), None);
+    user.settle();
+    user.press(Key::F6, NONE);
+    user.settle();
+    assert!(user.window.can(Do::ExtractAll));
+    user.click_text("sub");
+    assert!(user.window.can(Do::CopyAcross) && !user.window.can(Do::MoveAcross));
+    user.window.run(Do::CopyAcross, &ctx);
+    user.finish("Extracted “sub” to “right”.");
+    assert!(right.join("sub/two.txt").exists());
+    // The mouse does the same, and never puts anything into the archive.
+    let (from, free) = (user.find_text("one.txt"), pos2(670.0, 500.0));
+    user.hold(from, free, SHIFT);
+    assert!(user.see_text("Copy “one.txt” to “right”").is_some());
+    user.pointer(free, Some(false), SHIFT);
+    user.finish("Extracted “one.txt” to “right”.");
+    assert!(right.join("one.txt").exists());
+    user.press(Key::F6, NONE);
+    user.settle();
+    for _ in 0..3 {
+        user.press(Key::ArrowDown, NONE);
+    }
+    assert_eq!(user.window.place(), Some(&*right));
+    assert_eq!(user.selected().as_deref(), Some("open.zip"));
+    assert!(!user.window.can(Do::CopyAcross) && !user.window.can(Do::MoveAcross));
+    user.window.run(Do::MoveAcross, &ctx);
+    assert_eq!(user.window.status(), "Files can't be added to an archive yet.");
+    user.press(Key::F6, NONE);
+    user.settle();
+
+    // It changes while it is open, and then it is gone.
+    fs::write(&archive, { small_zip(Some("x")) }).unwrap();
+    fs::remove_file(&archive).unwrap();
+    user.window.run(Do::Refresh, &ctx);
+    user.wait("the reason", |window| window.shown().is_some_and(|answer| answer.error.is_some()));
+    assert_eq!(user.window.shown().unwrap().error.as_deref(), Some("This folder doesn't exist."));
+    fs::write(&archive, &before).unwrap();
+    user.window.run(Do::Refresh, &ctx);
+    user.wait("the archive", |window| window.shown().is_some_and(|answer| answer.found.len() == 2));
+    assert_eq!(fs::read(&archive).unwrap(), before);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn looking_into_locked_archives() {
+    let (_folder, _, right) = two_places("locked");
+    write_seven(&right.join("hidden.7z"), "right");
+    fs::write(right.join("locked.zip"), small_zip(Some("right"))).unwrap();
+    let mut user = User::new(Some(right.clone()));
+    let ctx = user.ctx.clone();
+    user.wait("the archives", |window| window.shown().is_some_and(|answer| answer.found.len() == 2));
+
+    // Even the names need the password. Escape leaves it closed, and nothing asks again by itself.
+    user.click_text("hidden.7z");
+    user.press(Key::Enter, NONE);
+    user.wait("the question", |window| window.extracting().is_some());
+    user.frame(vec![]);
+    user.press(Key::Escape, NONE);
+    assert_eq!(user.window.status(), "Press F5 to type the password.");
+    std::thread::sleep(Duration::from_millis(700));
+    user.settle();
+    assert!(user.window.extracting().is_none() && user.window.shown().unwrap().found.is_empty());
+    user.press(Key::F5, NONE);
+    user.wait("the question", |window| window.extracting().is_some());
+    user.frame(vec![]);
+    user.type_text("wrong");
+    user.press(Key::Enter, NONE);
+    user.wait("the reason", |window| window.extracting().is_some_and(|question| question.problem.is_some()));
+    user.frame(vec![]);
+    user.type_text("right");
+    user.press(Key::Enter, NONE);
+    user.wait("its content", |window| window.shown().is_some_and(|answer| answer.found.len() == 2));
+    assert_eq!(user.names(), ["sub", "one.txt"]);
+    // It isn't asked for again.
+    user.click_text("one.txt");
+    user.press(Key::Enter, NONE);
+    user.finish("Opened a read-only copy of “one.txt”.");
+    let copy = user.opened.lock().unwrap().pop().unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "one.txt");
+    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+
+    // Here everybody sees the names, so it asks when a file is needed.
+    user.window.open(Some(right.join("locked.zip")), None);
+    user.wait("its content", |window| window.shown().is_some_and(|answer| answer.found.len() == 2));
+    assert!(user.window.extracting().is_none());
+    user.click_text("one.txt");
+    user.press(Key::Enter, NONE);
+    user.wait("the question", |window| window.extracting().is_some());
+    user.frame(vec![]);
+    user.type_text("right");
+    user.press(Key::Enter, NONE);
+    user.finish("Opened a read-only copy of “one.txt”.");
+    let copy = user.opened.lock().unwrap().pop().unwrap();
+    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+    user.window.run(Do::ExtractAll, &ctx);
+    user.frame(vec![]);
+    user.frame(vec![]);
+    user.press(Key::Enter, NONE);
+    user.finish("Extracted “locked” to “right”.");
+    assert_eq!(fs::read_to_string(right.join("locked/sub/two.txt")).unwrap(), "sub/two.txt");
 }
