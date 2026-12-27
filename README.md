@@ -98,7 +98,7 @@ cargo run --release -p ggb-bench -- bench --index million.ggb
 
 Download `GGBrowser-Setup.exe` from [Releases](https://github.com/MitchTravis0/GGBrowser/releases). It needs 64-bit Windows 10 (1809) or 11 and an administrator, because the search service reads the drives' file tables.
 
-The files **aren't signed yet**, so Windows says "unknown publisher" and may show "Windows protected your PC". Each release lists a SHA-256 checksum to compare:
+The files **aren't signed yet** (see the [code signing policy](#code-signing-policy)), so Windows says "unknown publisher" and may show "Windows protected your PC". Each release lists a SHA-256 checksum to compare:
 
 ```powershell
 Get-FileHash GGBrowser-Setup.exe
@@ -161,6 +161,19 @@ cargo run --release -p ggb-app
 ## Security
 
 Please report security problems [privately](https://github.com/MitchTravis0/GGBrowser/security/advisories/new), not as a public issue.
+
+## Code signing policy
+
+The files aren't signed yet. We have applied to the SignPath Foundation, and this is how it will work if they accept the project:
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committer, reviewer and approver:** [MitchTravis0](https://github.com/MitchTravis0). Changes from anyone else are reviewed before they go in, and every release is approved by hand.
+- **Only our own programs are signed**, and only as GitHub Actions built them from the source code here.
+
+### Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The only thing it goes online for is [updates](#updates), from GitHub, if you turned on automatic checks or choose **Check for updates**. [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) applies to that.
 
 ## License
 

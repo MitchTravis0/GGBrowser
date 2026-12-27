@@ -13,7 +13,7 @@
 
 If you have 0.1, press Ctrl+K and choose **Check for updates**. Otherwise, download `GGBrowser-Setup.exe` below and run it. It needs 64-bit Windows 10 (1809) or 11 and an administrator, because the search service reads the drives' file tables.
 
-It **isn't signed yet**, so Windows says "unknown publisher" and may show "Windows protected your PC". You can compare the checksum at the end first.
+It **isn't signed yet** (see our [code signing policy](https://github.com/MitchTravis0/GGBrowser#code-signing-policy)), so Windows says "unknown publisher" and may show "Windows protected your PC". You can compare the checksum at the end first.
 
 ## Install on Linux
 
