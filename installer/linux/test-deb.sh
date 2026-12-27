@@ -7,10 +7,15 @@ service=/usr/lib/ggbrowser/ggb-service
 install() { ${GGB_INSTALL:-apt-get install -y --reinstall} "$1" > /dev/null; }
 ready() {
     for _ in $(seq 300); do
-        $service status 2> /dev/null | grep -q Ready && return
+        # Every drive, because a small one is ready long before the one with the system.
+        if states=$($service status 2> /dev/null) && [ -n "$states" ] && ! grep -qv "Ready$" <<< "$states"; then
+            echo "$states"
+            return
+        fi
         sleep .2
     done
-    systemctl status --no-pager ggbrowser
+    $service status || true
+    systemctl status --no-pager ggbrowser || true
     journalctl --no-pager -u ggbrowser
     return 1
 }
