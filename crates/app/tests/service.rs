@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
-use ggb_app::search::{Answer, Searcher, Source, Wanted};
+use ggb_app::search::{Answer, Found, Searcher, Source, Wanted};
 use ggb_bench::follow::scan_folder;
 use ggb_platform::Scan;
 use ggb_service::client::{Client, RunBy};
@@ -176,6 +176,35 @@ fn finds_real_files() {
     assert!(searcher.answer().is_none(), "it searched in the background");
     searcher.set_in_front(true);
     wait(&searcher, "back in front", has("appnew.txt"));
+
+    // What takes space, down to a deleted file.
+    let space = |place: PathBuf| Wanted { place: Some(place), space: true, ..Wanted::default() };
+    fs::write(file("app sub").join("large.bin"), vec![1; 300_000]).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    searcher.ask(space(test.root.clone()));
+    let sums = wait(&searcher, "what takes space", |answer| answer.wanted.space);
+    assert_eq!((&*sums.found.row(0).name, sums.found.path(0)), ("app sub", file("app sub")));
+    let Found::InSpace(shown) = &sums.found else { panic!("something else") };
+    let count = fs::read_dir(&test.root).unwrap().filter(|one| one.as_ref().unwrap().path().is_file()).count() + 2;
+    assert_eq!(shown.total().1, count as u64);
+    assert!(shown.row(0).used >= 300_000 && shown.row(0).size == 300_000, "{:?}", shown.row(0));
+    fs::remove_file(file("app sub").join("large.bin")).unwrap();
+    searcher.ask(space(test.root.clone()));
+    wait(
+        &searcher,
+        "without the deleted file",
+        |answer| matches!(&answer.found, Found::InSpace(space) if space.total().1 == count as u64 - 1),
+    );
+    searcher.ask(Wanted { space: true, ..Wanted::default() });
+    let drives = wait(&searcher, "all drives", |answer| answer.wanted.place.is_none() && answer.wanted.space);
+    assert_eq!((drives.found.len(), drives.found.path(0)), (1, test.root.ancestors().last().unwrap().to_owned()));
+    assert!(drives.found.is_top());
+    searcher.ask(space(file("not there")));
+    wait(&searcher, "a missing folder", |answer| answer.error.as_ref().is_some_and(|why| why.contains("in the index")));
+    searcher.ask(space("Q:\\".into()));
+    wait(&searcher, "a missing drive", |answer| {
+        answer.error.as_ref().is_some_and(|why| why.contains("read this folder"))
+    });
 
     searcher.ask(everywhere("size:huge"));
     let wrong = wait(&searcher, "wrong search", |answer| answer.error.is_some());

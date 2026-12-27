@@ -15,15 +15,15 @@ use crate::index::{DIR, HIDDEN, Index, LOST, NO_PARENT, bad_links};
 use crate::live::Live;
 
 const MAGIC: [u8; 8] = *b"GGBINDEX";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: u64 = 8 + 4 + 4 + 4;
 const CHECKSUM: u64 = 4;
 const LIVE_MAGIC: [u8; 8] = *b"GGB_LIVE";
-const LIVE_VERSION: u32 = 1;
+const LIVE_VERSION: u32 = 2;
 /// Magic, version, and the lengths of the index, the list of waiting entries, and the note.
 const LIVE_HEADER: u64 = 8 + 4 + 8 + 4 + 4;
-/// Name end, parent, size, modified and flags.
-const PER_ENTRY: u64 = 4 + 4 + 8 + 8 + 1;
+/// Name end, parent, size, size on the drive, modified and flags.
+const PER_ENTRY: u64 = 4 + 4 + 8 + 8 + 8 + 1;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -79,6 +79,7 @@ impl Index {
         write_array(&mut out, &self.name_at[1..], u32::to_le_bytes)?;
         write_array(&mut out, &self.parents, u32::to_le_bytes)?;
         write_array(&mut out, &self.sizes, u64::to_le_bytes)?;
+        write_array(&mut out, &self.used, u64::to_le_bytes)?;
         write_array(&mut out, &self.modified, i64::to_le_bytes)?;
         // What is lost is worked out again when loading a live index.
         write_array(&mut out, &self.flags, |flags| [flags & !LOST])?;
@@ -116,11 +117,13 @@ impl Index {
             folded_at: Vec::new(),
             parents: Vec::with_capacity(n),
             sizes: Vec::with_capacity(n),
+            used: Vec::with_capacity(n),
             modified: Vec::with_capacity(n),
             flags: vec![0; n],
         };
         read_array(&mut input, n, &mut index.parents, u32::from_le_bytes)?;
         read_array(&mut input, n, &mut index.sizes, u64::from_le_bytes)?;
+        read_array(&mut input, n, &mut index.used, u64::from_le_bytes)?;
         read_array(&mut input, n, &mut index.modified, i64::from_le_bytes)?;
         input.read_exact(&mut index.flags)?;
         index.names = vec![0; name_bytes as usize];
@@ -326,7 +329,7 @@ mod tests {
         for (name, parent, is_dir) in
             [("C:", None, true), ("Docs", Some(0), true), ("a.txt", Some(1), false), ("é", Some(1), false)]
         {
-            let entry = Entry { name: name.as_bytes(), parent, size: 7, modified: -5, is_dir };
+            let entry = Entry { name: name.as_bytes(), parent, size: 7, used: 7, modified: -5, is_dir };
             builder.push(entry).unwrap();
         }
         let mut bytes = Vec::new();
@@ -416,7 +419,7 @@ mod tests {
         let index = read(&sample()).unwrap();
         let mut live = Live::new(index, vec![5, 6, 7, 8], &[]);
         let name = |folder, name: &[u8]| vec![Name { folder: Some(folder), name: name.to_vec() }];
-        let change = |file, names, is_dir| Change { file, names, size: 1, modified: 2, is_dir };
+        let change = |file, names, is_dir| Change { file, names, size: 1, used: 1, modified: 2, is_dir };
         live.apply(&[
             change(20, name(99, b"waits"), true),
             change(21, name(20, b"inside it"), false),
@@ -447,7 +450,7 @@ mod tests {
         assert_eq!(again, bytes);
         // What was waiting is still found once its folder comes.
         let names = vec![Name { folder: Some(5), name: b"late".to_vec() }];
-        live.apply(&[Change { file: 99, names, size: 0, modified: 0, is_dir: true }]).unwrap();
+        live.apply(&[Change { file: 99, names, size: 0, used: 0, modified: 0, is_dir: true }]).unwrap();
         assert_eq!((live.waiting(), count(&live)), (0, 6));
     }
 

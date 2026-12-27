@@ -16,7 +16,9 @@ const FRESH: Duration = Duration::from_secs(10);
 struct Walked {
     place: PathBuf,
     index: Arc<Index>,
-    /// The folder as the index calls it. Links and drives with two names lead elsewhere.
+    /// The folder itself.
+    top: u32,
+    /// The same as the index calls it. Links and drives with two names lead elsewhere.
     under: String,
     at: Instant,
     took: Duration,
@@ -52,8 +54,9 @@ fn walk(place: PathBuf, cancel: &AtomicBool) -> Result<Walked, String> {
     let (index, _) = index.finish().map_err(|error| error.to_string())?;
     // It begins with the folders above. `\` after a drive isn't one of them.
     let above = real.components().enumerate().filter(|(at, part)| *at == 0 || *part != Component::RootDir).count() - 1;
-    let under = String::from_utf8_lossy(&index.path(above as u32, std::path::MAIN_SEPARATOR as u8)).into_owned();
-    Ok(Walked { place, index: index.into(), under, at: Instant::now(), took: start.elapsed() })
+    let top = above as u32;
+    let under = String::from_utf8_lossy(&index.path(top, std::path::MAIN_SEPARATOR as u8)).into_owned();
+    Ok(Walked { place, index: index.into(), top, under, at: Instant::now(), took: start.elapsed() })
 }
 
 impl Slow {
@@ -90,14 +93,18 @@ impl Slow {
                 shared.notice(None);
                 if self.answered.as_ref() != Some(wanted) {
                     let text = wanted.query_in(Some(&ready.under));
-                    if search_index(&ready.index, wanted, &text, ready.took, shared) {
+                    if wanted.is_space() {
+                        // Windows only tells the size here, and Linux both.
+                        add_up(&ready.index, wanted, &[ready.top], cfg!(not(windows)), ready.took, shared);
+                        self.answered = Some(wanted.clone());
+                    } else if search_index(&ready.index, wanted, &text, ready.took, shared) {
                         self.answered = Some(wanted.clone());
                     }
                 }
             }
             None => {
                 let name = place.file_name().unwrap_or(place.as_os_str()).to_string_lossy();
-                shared.notice(Some(format!("Reading “{name}” to search in it…")));
+                shared.notice(Some(format!("Reading “{name}” first…")));
             }
         }
         if self.running.is_some() { LOOK } else { left.unwrap_or(LOOK).max(LOOK) }

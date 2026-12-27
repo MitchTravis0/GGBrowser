@@ -17,6 +17,7 @@ use ggb_core::{BuildError, Entry, IndexBuilder};
 use ntfs_mft::{FileNameNamespace, NtfsFileReference, NtfsName, RawMftLeanEntry, RawMftLeanScanOptions, Volume};
 use rayon::prelude::*;
 
+use crate::record::{restore_sector_ends, used};
 use crate::walk::add_root;
 use crate::{Report, ScanError, Scanner};
 
@@ -31,22 +32,22 @@ pub(crate) const FIRST_USER_RECORD: u64 = 24;
 /// Set in the tags of links and mounted drives, but not of cloud or compressed files.
 pub(crate) const NAME_SURROGATE: u32 = 0x2000_0000;
 /// Marks a short 8.3 name.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, target_os = "linux"))]
 pub(crate) const DOS_NAME: u8 = 2;
 
 pub struct NtfsTable {
     pub threads: usize,
     /// How much each thread reads at a time.
     pub buffer_bytes: usize,
-    /// Also find out which permissions each folder has. This reads the table a second time.
-    pub permissions: bool,
+    /// Also find out which permissions each folder has, and how much space everything takes on the drive. This reads the table a second time.
+    pub details: bool,
 }
 
 impl Default for NtfsTable {
     fn default() -> Self {
         // The disk is the limit, not the processor. More threads save a second or two on an SSD, but
         // make a hard disk jump around and take more than twice as long.
-        Self { threads: 1, buffer_bytes: 256 * 1024, permissions: true }
+        Self { threads: 1, buffer_bytes: 256 * 1024, details: true }
     }
 }
 
@@ -57,8 +58,8 @@ impl Scanner for NtfsTable {
         let volume = open(&root).map_err(ScanError::Root)?;
         let start = Instant::now();
         let mut table = read(&volume, self.threads, self.buffer_bytes, cancel)?;
-        if self.permissions {
-            table.permissions = read_permissions(&volume, cancel)?;
+        if self.details {
+            table.details = read_details(&volume, cancel)?;
         }
         drop(volume);
         let table_time = start.elapsed();
@@ -128,7 +129,7 @@ struct Part {
 
 struct Table {
     parts: Vec<Part>,
-    permissions: Permissions,
+    details: Details,
 }
 
 fn read(volume: &Volume, threads: usize, buffer: usize, cancel: &AtomicBool) -> Result<Table, ScanError> {
@@ -161,20 +162,28 @@ fn read(volume: &Volume, threads: usize, buffer: usize, cancel: &AtomicBool) -> 
             ntfs_mft::ScanError::Scanner(error) => scanned(error),
             ntfs_mft::ScanError::Consumer(error) => error,
         })?;
-    Ok(Table { parts, permissions: Permissions::new() })
+    Ok(Table { parts, details: Details::default() })
 }
 
 /// For each folder's record number, its sequence and the number of its permissions.
 type Permissions = HashMap<u64, (u16, u32)>;
 
-/// `ntfs-mft` leaves the permission numbers out, so this goes through the table again for them.
-fn read_permissions(volume: &Volume, cancel: &AtomicBool) -> Result<Permissions, ScanError> {
+#[derive(Default)]
+struct Details {
+    permissions: Permissions,
+    /// How many bytes of the drive the file with each number takes.
+    used: Vec<u64>,
+}
+
+/// What `ntfs-mft` leaves out: the permission numbers, and how much space files with holes, compressed files and
+/// folders take. So this goes through the table again.
+fn read_details(volume: &Volume, cancel: &AtomicBool) -> Result<Details, ScanError> {
     let scanned = |error| ScanError::Root(to_io(error));
     let mft = volume.raw_mft().map_err(scanned)?;
     let size = mft.file_record_size();
     let mut table = mft.byte_reader().map_err(scanned)?;
     let mut left = table.len() / size as u64;
-    let mut permissions = Permissions::new();
+    let mut details = Details { permissions: Permissions::new(), used: vec![0; left as usize] };
     let mut buffer = vec![0; size * 1024];
     let mut number = 0;
     while left > 0 {
@@ -184,15 +193,21 @@ fn read_permissions(volume: &Volume, cancel: &AtomicBool) -> Result<Permissions,
         let records = left.min(1024) as usize;
         let bytes = &mut buffer[..records * size];
         table.read_exact(bytes).map_err(ScanError::Root)?;
-        for record in bytes.chunks_exact(size) {
+        for record in bytes.chunks_exact_mut(size) {
+            restore_sector_ends(record);
             if let Some(found) = folder_permissions(record) {
-                permissions.insert(number, found);
+                details.permissions.insert(number, found);
+            }
+            if let Some((file, used)) = used(record, number)
+                && let Some(sum) = details.used.get_mut(file as usize)
+            {
+                *sum = sum.saturating_add(used);
             }
             number += 1;
         }
         left -= records as u64;
     }
-    Ok(permissions)
+    Ok(details)
 }
 
 /// The sequence and permission number in a folder's record. `None` for anything else, and for folders
@@ -311,7 +326,7 @@ impl Table {
             }
             let number = folder.record_number();
             if let Some(id) = id
-                && let Some(&(sequence, permissions)) = self.permissions.get(&number)
+                && let Some(&(sequence, permissions)) = self.details.permissions.get(&number)
                 && (number < FIRST_USER_RECORD || sequence == folder.sequence())
             {
                 report.permissions.push((id, permissions));
@@ -336,6 +351,7 @@ impl Table {
                         name: name(order[at]),
                         parent: Some(parent),
                         size: item.size,
+                        used: self.details.used.get(item.file.record_number() as usize).copied().unwrap_or(item.size),
                         modified: item.modified,
                         is_dir,
                     };
@@ -394,12 +410,19 @@ mod tests {
             part.names.extend_from_slice(name.as_bytes());
             part.rows.push(Row { file, parent, size: 7, modified: 9, name_at, name_len: name.len() as u16, kind });
         }
-        Table { parts, permissions: Permissions::from([(ROOT, (5, 500)), (90, (3, 700)), (40, (1, 800))]) }
+        Table {
+            parts,
+            details: Details {
+                permissions: Permissions::from([(ROOT, (5, 500)), (90, (3, 700)), (40, (1, 800))]),
+                used: vec![1; 41],
+            },
+        }
     }
 
     fn paths(table: Table) -> (Vec<String>, Report) {
         let mut builder = IndexBuilder::default();
-        let root = builder.push(Entry { name: b"C:", parent: None, size: 0, modified: 0, is_dir: true }).unwrap();
+        let root =
+            builder.push(Entry { name: b"C:", parent: None, size: 0, used: 0, modified: 0, is_dir: true }).unwrap();
         let report = table.add_to(&mut builder, root, &GO).unwrap();
         let (index, detached) = builder.finish().unwrap();
         assert_eq!(detached, 0);
@@ -490,7 +513,7 @@ mod tests {
 
     /// Our own reader of single records must say the same as `ntfs-mft` about every file.
     #[cfg(target_os = "linux")]
-    fn records_match(volume: &Volume) {
+    fn records_match(volume: &Volume, used: &[u64]) {
         use crate::record::{Found, look_up, restore_sector_ends};
         let mft = volume.raw_mft().unwrap();
         let size = mft.file_record_size();
@@ -526,6 +549,7 @@ mod tests {
                     (folder, bytes, found.size, found.modified, found.is_dir)
                 })
                 .collect();
+            assert_eq!(found.used, used[file as usize & 0xFFFF_FFFF_FFFF], "{file:x} on the drive");
             names.sort();
             expected.sort();
             assert_eq!(&names, expected, "{file:x}");
@@ -545,11 +569,11 @@ mod tests {
             found
         });
         assert_eq!(results[0], results[1]);
-        let permissions = read_permissions(&volume, &GO).unwrap();
+        let Details { permissions, used } = read_details(&volume, &GO).unwrap();
         let numbers: std::collections::BTreeSet<_> = permissions.values().map(|found| found.1).collect();
         println!("{} folders with permission numbers {numbers:?}", permissions.len());
         println!("{}", std::mem::take(&mut results[0]).join("\n"));
-        records_match(&volume);
+        records_match(&volume, &used);
         assert!(matches!(read(&volume, 4, 1 << 18, &AtomicBool::new(true)), Err(ScanError::Cancelled)));
     }
 }

@@ -114,6 +114,28 @@ impl Test {
         results.items.into_iter().map(|item| PathBuf::from(std::ffi::OsStr::from_bytes(&item.path))).collect()
     }
 
+    /// Files that this account can get to, and how much of the drive they take.
+    fn counted(&self, found: &BTreeSet<PathBuf>) -> (u64, u64) {
+        let mut seen = std::collections::HashSet::new();
+        let files = found.iter().filter_map(|path| fs::symlink_metadata(path).ok()).filter(|data| !data.is_dir());
+        files.fold((0, 0), |sum, data| {
+            let is_new = seen.insert((data.dev(), data.ino()));
+            (sum.0 + 1, sum.1 + if is_new { data.blocks() * 512 } else { 0 })
+        })
+    }
+
+    fn added_up(&self) -> (u64, u64) {
+        let place = self.top.as_os_str().as_bytes().to_vec();
+        let request = Request::Space { place, limit: u32::MAX };
+        match Client::connect(&self.socket, RunBy::Administrator).unwrap().ask(&request).unwrap() {
+            Reply::Space(shares) => {
+                let used = shares.iter().filter(|share| !share.is_dir).map(|share| share.used).sum();
+                (shares.first().map_or(0, |top| top.files), used)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Compares both for everyone, giving the service a moment to notice changes.
     fn compare(&self, what: &str) {
         let start = Instant::now();
@@ -121,10 +143,12 @@ impl Test {
         for person in PEOPLE {
             counts.push(loop {
                 let (real, ours) = as_person(person, || (self.browsed(), self.searched()));
-                if real == ours {
+                let (counted, added) = as_person(person, || (self.counted(&real), self.added_up()));
+                if real == ours && counted == added {
                     break real.len();
                 }
                 if start.elapsed() > Duration::from_secs(4) {
+                    println!("files and bytes: {counted:?}, added up {added:?}");
                     println!("hidden: {:#?}", real.difference(&ours).take(5).collect::<Vec<_>>());
                     println!("leaked: {:#?}", ours.difference(&real).take(5).collect::<Vec<_>>());
                     panic!("{what}: {person:?} finds {} instead of {}", ours.len(), real.len());

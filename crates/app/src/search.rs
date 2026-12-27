@@ -10,6 +10,7 @@ use ggb_service::protocol::Results;
 
 use crate::folder::{self, Entry};
 use crate::icons::{self, Icon};
+use crate::space::Space;
 use crate::text;
 
 /// These come first, because finding the best few is much faster than sorting very many.
@@ -40,6 +41,12 @@ const NOT_RUNNING: &str = if cfg!(windows) {
     "The search service isn't running, so only the open folder can be searched. This starts it: sudo systemctl enable --now ggbrowser"
 };
 
+pub(crate) const TOO_OLD: &str = if cfg!(windows) {
+    "The search service is older than this app, and can't add up sizes yet."
+} else {
+    "The search service is older than this app, and can't add up sizes yet. This starts the new one: sudo systemctl restart ggbrowser"
+};
+
 /// How often to look for changes, at most.
 const REFRESH: Duration = Duration::from_millis(500);
 
@@ -56,6 +63,8 @@ pub struct Wanted {
     pub text: String,
     pub order: Order,
     pub filter: Filter,
+    /// What takes the most space, unless something is searched for.
+    pub space: bool,
 }
 
 /// Chosen with buttons instead of typed.
@@ -91,13 +100,25 @@ impl Wanted {
         !self.text.trim().is_empty()
     }
 
-    fn query(&self) -> String {
-        // On Linux, a folder is often reached through a link, but the service only knows its real path.
-        let real = self.place.as_ref().map(|place| match cfg!(windows) {
+    pub fn is_space(&self) -> bool {
+        self.space && !self.is_search()
+    }
+
+    /// Whether the searcher answers this. Otherwise the folder itself does.
+    pub fn is_asked(&self) -> bool {
+        self.space || self.is_search()
+    }
+
+    /// On Linux, a folder is often reached through a link, but the service only knows its real path.
+    fn real_place(&self) -> Option<PathBuf> {
+        self.place.as_ref().map(|place| match cfg!(windows) {
             true => place.clone(),
             false => std::fs::canonicalize(place).unwrap_or_else(|_| place.clone()),
-        });
-        self.query_in(real.map(|place| place.display().to_string()).as_deref())
+        })
+    }
+
+    fn query(&self) -> String {
+        self.query_in(self.real_place().map(|place| place.display().to_string()).as_deref())
     }
 
     fn query_in(&self, place: Option<&str>) -> String {
@@ -131,6 +152,8 @@ pub enum Found {
     Real(Arc<Results>),
     /// The folder itself, and what is in it.
     InFolder(Option<PathBuf>, Arc<Vec<Entry>>),
+    /// The same, with everything in each folder added up.
+    InSpace(Arc<Space>),
 }
 
 pub struct Row {
@@ -149,6 +172,16 @@ impl Found {
             Self::InFile(_, ids) => ids.len(),
             Self::Real(results) => results.items.len(),
             Self::InFolder(_, entries) => entries.len(),
+            Self::InSpace(space) => space.rows(),
+        }
+    }
+
+    /// Whether these are the drives, which can't be renamed or deleted.
+    pub fn is_top(&self) -> bool {
+        match self {
+            Self::InFolder(place, _) => place.is_none(),
+            Self::InSpace(space) => space.place.is_none(),
+            _ => false,
         }
     }
 
@@ -195,6 +228,18 @@ impl Found {
                 let (name, folder) = (name.to_string_lossy().into_owned(), String::new());
                 Row { name, folder, size: *size, modified: *modified, is_dir: *is_dir, hidden: *hidden }
             }
+            Self::InSpace(space) => {
+                let share = space.row(row);
+                Row {
+                    name: text(&share.name),
+                    folder: String::new(),
+                    // That of the file itself, which is checked before it is deleted.
+                    size: if share.is_dir { 0 } else { share.size },
+                    modified: Some(share.modified),
+                    is_dir: share.is_dir,
+                    hidden: false,
+                }
+            }
         }
     }
 
@@ -207,6 +252,7 @@ impl Found {
                 let Entry { name, path, .. } = &entries[row];
                 path.clone().unwrap_or_else(|| place.as_deref().unwrap_or(Path::new("")).join(name))
             }
+            Self::InSpace(space) => space.path_of_row(row),
         }
     }
 
@@ -217,6 +263,7 @@ impl Found {
                 let name = path.file_name().filter(|_| path.parent() == Some(place))?;
                 entries.iter().position(|entry| entry.name == name)
             }
+            Self::InSpace(space) => space.row_of(path),
             _ => (0..self.len()).find(|row| self.path(*row) == path),
         }
     }
@@ -260,6 +307,11 @@ impl Shared {
     fn answer(&self, answer: Answer) {
         *self.answer.lock().unwrap() = Some(answer);
         (self.ready)();
+    }
+
+    fn sum(&self, wanted: &Wanted, space: Arc<Space>, time: Duration) {
+        let (total, rows) = (space.total().1, space.rows());
+        self.answer(Answer { wanted: wanted.clone(), found: Found::InSpace(space), total, rows, error: None, time });
     }
 
     fn refuse(&self, wanted: Wanted, error: String, time: Duration) {
@@ -344,11 +396,27 @@ impl Searcher {
 fn search_file(index: &Arc<Index>, shared: &Shared) {
     loop {
         let wanted = shared.next(None, true).unwrap_or_default();
+        if wanted.is_space() {
+            let folders: Vec<_> = match &wanted.place {
+                Some(place) => {
+                    let path = place.as_os_str().as_encoded_bytes();
+                    index.folder_at(path, std::path::MAIN_SEPARATOR as u8).into_iter().collect()
+                }
+                None => (0..index.len() as u32).filter(|id| index.parent(*id).is_none()).collect(),
+            };
+            add_up(index, &wanted, &folders, true, Duration::ZERO, shared);
+        }
         if !wanted.is_search() {
             continue;
         }
         search_index(index, &wanted, &wanted.query(), Duration::ZERO, shared);
     }
+}
+
+fn add_up(index: &Index, wanted: &Wanted, at: &[u32], is_on_drive: bool, before: Duration, shared: &Shared) {
+    let start = Instant::now();
+    let space = Space::of_index(wanted.place.clone(), index, at, is_on_drive);
+    shared.sum(wanted, space.into(), before + start.elapsed());
 }
 
 /// `false` if something else is wanted now. `before` is how long it took until the search could begin.
@@ -384,12 +452,18 @@ mod service {
     use ggb_service::client::Client;
     use ggb_service::protocol::{Drive, DriveState, MOST_RESULTS, Reply, Request};
 
+    use crate::space::MOST;
+
     use super::slow::Slow;
     use super::*;
 
     /// Typing has stopped, so the rest of the results can come. The service can't stop a search, so asking for them
     /// earlier would hold up the next letter.
     const TYPING: Duration = Duration::from_millis(100);
+
+    /// How long after a question about space to look again. The service needs about this long to see a file that was
+    /// just deleted.
+    const SETTLED: Duration = Duration::from_millis(1500);
 
     /// What the window has now.
     struct Shown {
@@ -402,17 +476,23 @@ mod service {
         let mut client = None;
         let mut wanted = Wanted::default();
         let mut shown = None;
+        let mut summed = None;
         let mut slow = Slow::default();
         loop {
-            let pause = match step(pipe, &mut client, &wanted, &mut shown, &mut slow, shared) {
+            let result = if wanted.is_space() {
+                add_up(pipe, &mut client, &wanted, &mut summed, &mut slow, shared)
+            } else {
+                step(pipe, &mut client, &wanted, &mut shown, &mut slow, shared)
+            };
+            let pause = match result {
                 Ok(pause) => pause,
                 Err(error) => {
                     // If it worked before, connecting again is worth a try at once.
                     let again = client.take().is_some_and(|connection| connection.worked);
                     if !again {
                         shared.missing(error.kind() == io::ErrorKind::NotFound);
-                        shown = None;
-                        if wanted.is_search()
+                        (shown, summed) = (None, None);
+                        if wanted.is_asked()
                             && let Some(place) = &wanted.place
                         {
                             let time = slow.step(&wanted, place, shared).min(REFRESH);
@@ -428,7 +508,11 @@ mod service {
                 }
             };
             if let Some(new) = shared.next(pause.time, pause.only_in_front) {
-                (wanted, shown) = (new, None);
+                if new == wanted && new.is_space() {
+                    // Something was changed, so what was read is out of date.
+                    slow.stop();
+                }
+                (wanted, shown, summed) = (new, None, None);
             }
         }
     }
@@ -452,6 +536,65 @@ mod service {
         only_in_front: bool,
     }
 
+    fn connect<'a>(pipe: &str, client: &'a mut Option<Connection>) -> io::Result<&'a mut Connection> {
+        Ok(match client {
+            Some(client) => client,
+            None => client.insert(Connection { client: Client::connect(pipe, RUN_BY)?, worked: false }),
+        })
+    }
+
+    /// The same as `step`, for what takes the most space.
+    fn add_up(
+        pipe: &str,
+        client: &mut Option<Connection>,
+        wanted: &Wanted,
+        summed: &mut Option<Arc<Space>>,
+        slow: &mut Slow,
+        shared: &Shared,
+    ) -> io::Result<Pause> {
+        let connection = connect(pipe, client)?;
+        // This also shows that the service answers us at all.
+        let drives = drives(connection)?;
+        shared.missing(false);
+        if let Some(place) = wanted.place.as_deref().filter(|place| !is_indexed(&drives, place)) {
+            return Ok(Pause { time: Some(slow.step(wanted, place, shared)), only_in_front: false });
+        }
+        slow.stop();
+        let ready = status(&drives, shared);
+        let place = wanted.real_place().map(|place| place.into_os_string().into_encoded_bytes()).unwrap_or_default();
+        let start = Instant::now();
+        let shares = match connection.ask(&Request::Space { place, limit: MOST }) {
+            Ok(Reply::Space(shares)) => shares,
+            Ok(Reply::Refused(why)) => {
+                shared.refuse(wanted.clone(), why, start.elapsed());
+                return Ok(Pause { time: None, only_in_front: true });
+            }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            // Older ones hang up when they don't know a question.
+            Err(_) => {
+                *client = None;
+                shared.refuse(wanted.clone(), TOO_OLD.into(), start.elapsed());
+                return Ok(Pause { time: None, only_in_front: true });
+            }
+        };
+        let time = start.elapsed();
+        if shares.is_empty() {
+            *summed = None;
+            if ready {
+                let why = "This folder isn't in the index, or this account may not open it.";
+                shared.refuse(wanted.clone(), why.into(), time);
+            }
+            return Ok(Pause { time: Some(SETTLED), only_in_front: ready });
+        }
+        let space = Space::new(wanted.place.clone(), shares, true);
+        let is_first = summed.is_none();
+        if summed.as_deref() != Some(&space) {
+            shared.sum(wanted, summed.insert(space.into()).clone(), time);
+        }
+        let pause = if is_first { SETTLED } else { until_refresh(time) };
+        Ok(Pause { time: Some(pause), only_in_front: ready })
+    }
+
     /// Does what is needed most, and says how long to wait before the next step.
     fn step(
         pipe: &str,
@@ -461,10 +604,7 @@ mod service {
         slow: &mut Slow,
         shared: &Shared,
     ) -> io::Result<Pause> {
-        let client = match client {
-            Some(client) => client,
-            None => client.insert(Connection { client: Client::connect(pipe, RUN_BY)?, worked: false }),
-        };
+        let client = connect(pipe, client)?;
         if !wanted.is_search() {
             slow.stop();
             let ready = status(&drives(client)?, shared);
@@ -490,7 +630,7 @@ mod service {
                 // The same text would be refused again.
                 return Ok(Pause { time: None, only_in_front: true });
             }
-            Reply::Status(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Reply::Status(_) | Reply::Space(_) => return Err(io::ErrorKind::InvalidData.into()),
         };
         shared.missing(false);
         let ready = if results.missing_drives > 0 || results.total == 0 {
@@ -538,7 +678,7 @@ mod service {
         match client.ask(&Request::Status)? {
             Reply::Status(drives) => Ok(drives),
             Reply::Refused(why) => Err(io::Error::other(why)),
-            Reply::Results(_) => Err(io::ErrorKind::InvalidData.into()),
+            Reply::Results(_) | Reply::Space(_) => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 

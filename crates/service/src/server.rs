@@ -97,6 +97,7 @@ impl Shared {
             let reply = match request {
                 Request::Search { text, limit, order } => session.search(&self.drives, &text, limit, order),
                 Request::Status => session.status(&self.drives),
+                Request::Space { place, limit } => session.space(&self.drives, &place, limit),
             };
             reply.send(&mut pipe)?;
         }

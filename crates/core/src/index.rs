@@ -17,6 +17,8 @@ pub struct Entry<'a> {
     /// ID of the containing folder. It may be added later than this entry.
     pub parent: Option<u32>,
     pub size: u64,
+    /// Bytes it takes on the drive.
+    pub used: u64,
     /// Seconds since 1970, UTC.
     pub modified: i64,
     pub is_dir: bool,
@@ -53,6 +55,7 @@ pub struct Index {
     /// Never contains a loop: `Links::check` runs on every way of creating an index.
     pub(crate) parents: Vec<u32>,
     pub(crate) sizes: Vec<u64>,
+    pub(crate) used: Vec<u64>,
     pub(crate) modified: Vec<i64>,
     pub(crate) flags: Vec<u8>,
 }
@@ -81,6 +84,11 @@ impl Index {
 
     pub fn size(&self, id: u32) -> u64 {
         self.sizes[id as usize]
+    }
+
+    /// Bytes it takes on the drive.
+    pub fn used(&self, id: u32) -> u64 {
+        self.used[id as usize]
     }
 
     pub fn modified(&self, id: u32) -> i64 {
@@ -125,7 +133,7 @@ impl Index {
             + self.folded.capacity()
             + self.flags.capacity()
             + 4 * (self.name_at.capacity() + self.folded_at.capacity() + self.parents.capacity())
-            + 8 * (self.sizes.capacity() + self.modified.capacity())
+            + 8 * (self.sizes.capacity() + self.used.capacity() + self.modified.capacity())
     }
 
     /// Fills in the folded names. Everything else must already be in place.
@@ -165,6 +173,7 @@ impl IndexBuilder {
                 folded_at: Vec::new(),
                 parents: Vec::with_capacity(entries),
                 sizes: Vec::with_capacity(entries),
+                used: Vec::with_capacity(entries),
                 modified: Vec::with_capacity(entries),
                 flags: Vec::with_capacity(entries),
             },
@@ -186,6 +195,7 @@ impl IndexBuilder {
         index.name_at.push(end);
         index.parents.push(entry.parent.unwrap_or(NO_PARENT));
         index.sizes.push(entry.size);
+        index.used.push(entry.used);
         index.modified.push(entry.modified);
         index.flags.push(if entry.is_dir { DIR } else { 0 });
         Ok(id)
@@ -203,6 +213,7 @@ impl IndexBuilder {
         index.name_at.shrink_to_fit();
         index.parents.shrink_to_fit();
         index.sizes.shrink_to_fit();
+        index.used.shrink_to_fit();
         index.modified.shrink_to_fit();
         index.flags.shrink_to_fit();
         index.fold_names()?;
@@ -250,7 +261,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, parent: Option<u32>, is_dir: bool) -> Entry<'_> {
-        Entry { name: name.as_bytes(), parent, size: 0, modified: 0, is_dir }
+        Entry { name: name.as_bytes(), parent, size: 0, used: 0, modified: 0, is_dir }
     }
 
     fn build(entries: &[Entry]) -> (Index, usize) {

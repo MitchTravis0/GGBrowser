@@ -8,6 +8,7 @@ use super::*;
 /// What each side has for itself.
 pub(super) struct Side {
     text: String,
+    is_space: bool,
     place: Option<PathBuf>,
     asked: Wanted,
     asked_at: Instant,
@@ -37,6 +38,7 @@ impl Side {
         browser.sort(Order::new(By::Name, false));
         Self {
             text: String::new(),
+            is_space: false,
             place: None,
             asked: Wanted::default(),
             asked_at: Instant::now(),
@@ -105,7 +107,7 @@ impl Window {
         macro_rules! swap {
             ($($field:ident)*) => { $(std::mem::swap(&mut self.$field, &mut other.$field);)* };
         }
-        swap!(text place asked asked_at folder_order search_order filter browser answer folder selection seek open_best
+        swap!(text is_space place asked asked_at folder_order search_order filter browser answer folder selection seek open_best
             is_resorted reveal page across scroll_to scroll back forward);
         self.other = Some(other);
         self.is_right = !self.is_right;
@@ -235,6 +237,9 @@ impl Window {
         if let Some(other) = &self.other {
             other.browser.open(other.place.clone());
         }
+        if self.asked.is_space() && !self.is_quiet {
+            self.searcher.ask(self.asked.clone());
+        }
     }
 
     /// For what isn't on this side.
@@ -318,7 +323,7 @@ impl Window {
     /// The files, on one side or on both.
     pub(super) fn sides(&mut self, ui: &mut Ui) {
         if self.other.is_none() {
-            self.list(ui);
+            self.list_and_map(ui);
             return;
         }
         let colors = palette(ui);
@@ -341,7 +346,7 @@ impl Window {
                 if is_active {
                     ui.painter().hline(head.x_range(), head.bottom() - 1.0, egui::Stroke::new(2.0, colors.accent));
                 }
-                self.list(ui);
+                self.list_and_map(ui);
             });
             if is_active {
                 continue;

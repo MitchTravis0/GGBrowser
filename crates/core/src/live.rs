@@ -22,6 +22,8 @@ pub struct Change {
     /// One for each hard link. Empty if the file is gone. Only the first counts for a folder.
     pub names: Vec<Name>,
     pub size: u64,
+    /// Bytes it takes on the drive.
+    pub used: u64,
     /// Seconds since 1970, UTC.
     pub modified: i64,
     pub is_dir: bool,
@@ -50,6 +52,8 @@ pub struct Found {
     /// See `Change::file`, except that it may be used again after the file is gone.
     pub file: u64,
     pub size: u64,
+    /// Bytes it takes on the drive.
+    pub used: u64,
     /// Seconds since 1970, UTC.
     pub modified: i64,
     pub is_dir: bool,
@@ -215,6 +219,7 @@ impl Live {
             let was = old.first().map(|&id| Found {
                 file,
                 size: self.index.size(id),
+                used: self.index.used(id),
                 modified: self.index.modified(id),
                 is_dir: self.index.is_dir(id),
             });
@@ -233,7 +238,14 @@ impl Live {
             if found.is_none() && !now.is_dir {
                 left.look.extend(names.iter().filter_map(|name| Some((name.folder?, name.name.clone()))));
             }
-            changes.push(Change { file, names, size: now.size, modified: now.modified, is_dir: now.is_dir });
+            changes.push(Change {
+                file,
+                names,
+                size: now.size,
+                used: now.used,
+                modified: now.modified,
+                is_dir: now.is_dir,
+            });
         }
         // So that the same changes always give the same index.
         changes.sort_unstable_by_key(|change| change.file);
@@ -244,6 +256,11 @@ impl Live {
             }
         }
         Ok(left)
+    }
+
+    /// Whether a file has hard links.
+    pub(crate) fn has_more_names(&self, file: u64) -> bool {
+        self.entries(file).nth(1).is_some()
     }
 
     /// The entry of a folder, if there is one.
@@ -297,6 +314,7 @@ impl Live {
             let parent = index.parents[from];
             index.parents[to] = if parent == NO_PARENT { NO_PARENT } else { new_ids[parent as usize] };
             index.sizes[to] = index.sizes[from];
+            index.used[to] = index.used[from];
             index.modified[to] = index.modified[from];
             index.flags[to] = index.flags[from];
             self.files[to] = self.files[from];
@@ -315,6 +333,7 @@ impl Live {
         index.folded.truncate(folded);
         index.parents.truncate(to);
         index.sizes.truncate(to);
+        index.used.truncate(to);
         index.modified.truncate(to);
         index.flags.truncate(to);
         self.files.truncate(to);
@@ -371,6 +390,7 @@ impl Live {
                     self.put_in(id, want.folder);
                 }
                 self.index.sizes[id as usize] = change.size;
+                self.index.used[id as usize] = change.used;
                 self.index.modified[id as usize] = change.modified;
                 false
             });
@@ -397,6 +417,7 @@ impl Live {
         add(&mut index.folded_at, ends.1);
         add(&mut index.parents, NO_PARENT);
         add(&mut index.sizes, change.size);
+        add(&mut index.used, change.used);
         add(&mut index.modified, change.modified);
         add(&mut index.flags, if change.is_dir { DIR } else { 0 });
         add(&mut self.files, change.file);
@@ -527,7 +548,7 @@ mod tests {
             folder: Some(folder).filter(|&folder| folder != 0),
             name: name.as_bytes().to_vec(),
         };
-        Change { file, names: names.iter().map(name).collect(), size: file * 10, modified: 0, is_dir }
+        Change { file, names: names.iter().map(name).collect(), size: file * 10, used: file * 10, modified: 0, is_dir }
     }
 
     fn folder(file: u64, parent: u64, name: &str) -> Change {
@@ -574,7 +595,7 @@ mod tests {
     #[test]
     fn a_folder_inside_itself() {
         let mut builder = IndexBuilder::default();
-        let entry = |name, parent| Entry { name, parent, size: 0, modified: 0, is_dir: true };
+        let entry = |name, parent| Entry { name, parent, size: 0, used: 0, modified: 0, is_dir: true };
         let top = builder.push(entry(b"C:", None)).unwrap();
         let outer = builder.push(entry(b"a", Some(top))).unwrap();
         builder.push(entry(b"b", Some(outer))).unwrap();
@@ -674,7 +695,7 @@ mod tests {
                         (0 | 1, _) if !drive.contains_key(&place) => {
                             let is_dir = random(2) == 0;
                             let size = if is_dir { 0 } else { step };
-                            drive.insert(place.clone(), Found { file: free, size, modified: 0, is_dir });
+                            drive.insert(place.clone(), Found { file: free, size, used: size, modified: 0, is_dir });
                             names.push(place);
                         }
                         (2, Some(old)) => {
@@ -750,7 +771,7 @@ mod tests {
         live.apply(&[folder(1, 0, "/"), folder(2, 1, "a"), folder(3, 1, "b"), folder(4, 2, "x"), file(5, 4, "in")])
             .unwrap();
         let seen = |folder, name: &str, found| Seen { folder, name: name.into(), found };
-        let x = Found { file: 4, size: 0, modified: 0, is_dir: true };
+        let x = Found { file: 4, size: 0, used: 0, modified: 0, is_dir: true };
         assert_eq!(live.apply_seen(&[seen(2, "x", None)], &[]).unwrap().gone, [4]);
         assert_eq!(live.index().visible(|_| true).count(), 3);
         assert_eq!(live.apply_seen(&[seen(3, "y", Some(x))], &[]).unwrap(), Left::default());

@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PrefixComponent};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, open, openat, stat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat, open, openat, stat, statat};
 use rustix::io::Errno;
 
 use crate::walk::{Item, Kind, Listing};
@@ -51,6 +51,11 @@ fn open_folder(folder: &Path) -> Result<OwnedFd, Errno> {
     }
 }
 
+/// Folders and links take space too. Linux always counts in blocks of 512 bytes here.
+pub(crate) fn on_drive(data: &Stat) -> u64 {
+    data.st_blocks as u64 * 512
+}
+
 pub fn list(path: &Path, file_system: &FileSystem) -> io::Result<Listing> {
     let folder = open_folder(path)?;
     let mut listing = Listing::default();
@@ -69,35 +74,37 @@ pub fn list(path: &Path, file_system: &FileSystem) -> io::Result<Listing> {
             continue;
         }
         let full_path = || path.join(OsStr::from_bytes(name.to_bytes()));
-        let (kind, size, modified) = match statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT) {
-            Ok(data) => {
-                let kind = match FileType::from_raw_mode(data.st_mode) {
-                    FileType::Symlink => Kind::Link,
-                    FileType::Directory if data.st_dev != file_system.device => Kind::OtherFileSystem,
-                    FileType::Directory => Kind::Folder,
-                    _ => Kind::File,
-                };
-                (kind, data.st_size as u64, data.st_mtime)
-            }
-            Err(error) => {
-                listing.errors.push((full_path(), error.into()));
-                if error == Errno::NOENT {
-                    continue;
+        let (kind, size, used, modified) =
+            match statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT) {
+                Ok(data) => {
+                    let kind = match FileType::from_raw_mode(data.st_mode) {
+                        FileType::Symlink => Kind::Link,
+                        FileType::Directory if data.st_dev != file_system.device => Kind::OtherFileSystem,
+                        FileType::Directory => Kind::Folder,
+                        _ => Kind::File,
+                    };
+                    (kind, data.st_size as u64, on_drive(&data), data.st_mtime)
                 }
-                // The name is known even if the details aren't, so keep it.
-                let kind = match entry.file_type() {
-                    FileType::Directory => Kind::Folder,
-                    FileType::Symlink => Kind::Link,
-                    _ => Kind::File,
-                };
-                (kind, 0, 0)
-            }
-        };
+                Err(error) => {
+                    listing.errors.push((full_path(), error.into()));
+                    if error == Errno::NOENT {
+                        continue;
+                    }
+                    // The name is known even if the details aren't, so keep it.
+                    let kind = match entry.file_type() {
+                        FileType::Directory => Kind::Folder,
+                        FileType::Symlink => Kind::Link,
+                        _ => Kind::File,
+                    };
+                    (kind, 0, 0, 0)
+                }
+            };
         listing.names.extend_from_slice(name.to_bytes());
         listing.items.push(Item {
             name_end: listing.names.len(),
             kind,
             size: if kind == Kind::File { size } else { 0 },
+            used,
             modified,
             path: (!matches!(kind, Kind::File | Kind::Link)).then(full_path),
         });

@@ -126,7 +126,7 @@ impl Window {
             let kind = icons::kind(about.icon());
             small(
                 ui,
-                if about.size.is_empty() || about.is_dir && !about.is_top {
+                if about.size.is_empty() || about.is_dir && !about.is_top && about.part.is_none() {
                     kind.into()
                 } else {
                     format!("{kind}, {}", about.size)

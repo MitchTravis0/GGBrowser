@@ -283,7 +283,7 @@ impl Generator {
         if id == 0 {
             self.name.extend_from_slice(b"C:");
             self.folders.push((0, 0));
-            return Entry { name: &self.name, parent: None, size: 0, modified, is_dir: true };
+            return Entry { name: &self.name, parent: None, size: 0, used: 0, modified, is_dir: true };
         }
 
         let deep_from = self.count / 3;
@@ -306,7 +306,7 @@ impl Generator {
             if deep || self.rng.below(14) > depth {
                 self.current = new;
             }
-            return Entry { name: &self.name, parent, size: 0, modified, is_dir: true };
+            return Entry { name: &self.name, parent, size: 0, used: 0, modified, is_dir: true };
         }
         self.file_name();
         // A hard link: another name for the previous file.
@@ -315,7 +315,7 @@ impl Generator {
             self.last_file = (self.rng.next_u64() & ((1 << bits) - 1), modified);
         }
         let (size, modified) = self.last_file;
-        Entry { name: &self.name, parent, size, modified, is_dir: false }
+        Entry { name: &self.name, parent, size, used: size, modified, is_dir: false }
     }
 
     /// Only a name, for changing a tree afterwards.

@@ -45,6 +45,7 @@ mod carry;
 mod commands;
 mod filters;
 mod sides;
+mod space;
 mod tiles;
 mod updates;
 mod welcome;
@@ -138,6 +139,8 @@ struct Seek {
 
 pub struct Window {
     pub text: String,
+    /// Whether it shows what takes space.
+    is_space: bool,
     place: Option<PathBuf>,
     /// What the list was last asked for, and when.
     asked: Wanted,
@@ -272,6 +275,7 @@ impl Window {
         browser.open(options.folder.clone());
         Self {
             text: options.search,
+            is_space: false,
             place: options.folder,
             asked: Wanted::default(),
             asked_at: Instant::now(),
@@ -350,17 +354,20 @@ impl Window {
             place: self.place.clone(),
             text: self.text.clone(),
             order: self.folder_order,
+            space: self.is_space,
             ..Wanted::default()
         };
         if wanted.is_search() {
             (wanted.order, wanted.filter) = (self.search_order, self.filter);
+        } else if wanted.space {
+            wanted.order = Order::new(By::Size, true);
         }
         wanted
     }
 
     /// What the list shows.
     pub fn shown(&self) -> Option<&Answer> {
-        if self.asked.is_search() { self.answer.as_ref() } else { self.folder.as_ref() }
+        if self.asked.is_asked() { self.answer.as_ref() } else { self.folder.as_ref() }
     }
 
     /// The selected thing, or of several the one that was reached last.
@@ -381,11 +388,14 @@ impl Window {
     /// Opens a folder, or the list of drives, as a new step that can be undone with "back".
     pub fn open(&mut self, place: Option<PathBuf>, select: Option<PathBuf>) {
         let here = self.spot();
+        let here_is_space = self.asked.is_space();
         if here.wanted.place != place || here.wanted.is_search() {
             self.back.push(here);
             self.forward.clear();
         }
-        self.go(Spot { wanted: Wanted { place, ..Wanted::default() }, selected: None, scroll: 0.0 });
+        // From a list of what takes space to the next one, but from a search to the files.
+        let space = here_is_space;
+        self.go(Spot { wanted: Wanted { place, space, ..Wanted::default() }, selected: None, scroll: 0.0 });
         self.seek = select.map(|path| Seek { path, reveal: true });
         self.seek_in_loaded();
     }
@@ -400,7 +410,7 @@ impl Window {
         if spot.wanted.is_search() {
             (self.search_order, self.filter) = (spot.wanted.order, spot.wanted.filter);
         }
-        (self.place, self.text) = (spot.wanted.place, spot.wanted.text);
+        (self.place, self.text, self.is_space) = (spot.wanted.place, spot.wanted.text, spot.wanted.space);
         self.answer = None;
         self.selection.clear();
         self.seek = spot.selected.map(|path| Seek { path, reveal: false });
@@ -412,7 +422,7 @@ impl Window {
 
     /// After a search in a folder its list is still there, so no new one comes that would select the thing.
     fn seek_in_loaded(&mut self) {
-        if self.folder.is_some() && !self.asked.is_search() {
+        if self.folder.is_some() && !self.asked.is_asked() {
             self.keep_selection(None);
         }
     }
@@ -467,6 +477,9 @@ impl Window {
 
     /// Sorts by this, or turns the order around if it already is. A search goes back to the best after that.
     fn sort_by(&mut self, by: By) {
+        if self.asked.is_space() {
+            return;
+        }
         let is_search = self.asked.is_search();
         // The largest and the newest are what people look for.
         let first = Order::new(by, by != By::Name);
@@ -544,7 +557,7 @@ impl Window {
         }
         let Some((answer, row)) = self.shown().zip(self.selection.one()) else { return };
         let (path, is_dir) = (answer.found.path(row), answer.found.row(row).is_dir);
-        if matches!(answer.found, Found::InFolder(None, _)) || path.parent().is_none() {
+        if answer.found.is_top() || path.parent().is_none() {
             self.hint = Some(self.not_here("renamed"));
         } else {
             self.naming = Some(Naming::new(path, is_dir));
@@ -814,7 +827,7 @@ impl Window {
                 Chosen::new(answer.found.path(row), is_dir, size, modified)
             })
             .collect();
-        let is_top = matches!(answer.found, Found::InFolder(None, _));
+        let is_top = answer.found.is_top();
         (!is_top && chosen.iter().all(|one| one.path.parent().is_some())).then_some(chosen)
     }
 
@@ -1254,7 +1267,7 @@ impl Window {
             }
             ui.add_space(6.0);
             let with_buttons = ui.available_width() > 600.0;
-            let buttons = if with_buttons { 5.0 * 38.0 + 6.0 } else { 0.0 };
+            let buttons = if with_buttons { 6.0 * 38.0 + 6.0 } else { 0.0 };
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width() - buttons, BAR), Sense::hover());
             ui.painter().rect_filled(bar, 10.0, colors.hover);
             let inside = egui::UiBuilder::new()
@@ -1273,6 +1286,12 @@ impl Window {
                 for (icon, name, key, action) in [
                     (Icon::NewFolder, "New folder", "Ctrl+Shift+N", Do::NewFolder),
                     (view.0, view.1, "Ctrl+G", Do::Grid),
+                    (
+                        Icon::Space,
+                        if self.asked.is_space() { "Show the files" } else { "Show what takes space" },
+                        "F7",
+                        Do::Space,
+                    ),
                     (Icon::Split, split, "F4", Do::Split),
                     (Icon::Panel, preview, "Ctrl+P", Do::Preview),
                     (Icon::More, "All actions", "Ctrl+K", Do::Open),
@@ -1485,17 +1504,23 @@ impl Window {
         {
             return stage.describe(self.setup_job()).into();
         }
-        let is_search = self.asked.is_search();
+        let is_search = self.asked.is_asked();
         // Without a search the service only matters where one is likely to start.
         let notice = self.searcher.notice().filter(|_| is_search || self.place.is_none());
         let waiting = self.shown().is_none_or(|answer| answer.wanted != self.asked && is_search);
         let mut line = match self.shown() {
             _ if waiting && (!is_search || notice.is_none()) => match (self.asked_at.elapsed() < SLOW, is_search) {
                 (true, _) => String::new(),
+                (false, true) if self.asked.is_space() => "Adding up…".into(),
                 (false, true) => "Searching…".into(),
                 (false, false) => "Opening…".into(),
             },
             None => String::new(),
+            Some(Answer { found: Found::InSpace(space), .. }) => {
+                let here = self.place.as_deref().map_or(folder::TOP.into(), short_name);
+                let line = space::describe(space, &self.drives.list());
+                if spoken { format!("{here}: {line}") } else { line }
+            }
             Some(answer) => describe(answer, spoken),
         };
         if self.selection.len() > 1 {
@@ -1707,7 +1732,7 @@ impl Window {
         let folder = if self.folder.is_none() { self.browser.answer_within(MOMENT) } else { self.browser.answer() };
         if let Some(mut folder) = folder {
             self.add_recent(&mut folder);
-            let is_shown = !self.asked.is_search();
+            let is_shown = !self.asked.is_asked();
             let old = self.folder.replace(folder);
             if is_shown {
                 self.keep_selection(old);
@@ -1733,7 +1758,8 @@ impl Window {
 
     fn receive_results(&mut self) {
         if let Some(mut answer) = self.searcher.answer()
-            && self.asked.is_search()
+            && self.asked.is_asked()
+            && answer.wanted.is_space() == self.asked.is_space()
             && answer.wanted.place == self.place
         {
             let old = self.answer.take();
@@ -1790,7 +1816,8 @@ impl Window {
 
     fn list(&mut self, ui: &mut Ui) {
         let Some(answer) = self.shown() else { return };
-        let in_folder = matches!(answer.found, Found::InFolder(..));
+        let in_space = matches!(answer.found, Found::InSpace(_));
+        let in_folder = in_space || matches!(answer.found, Found::InFolder(..));
         let columns = Columns::new(ui.max_rect(), !in_folder);
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         if let Some(column) = columns.folder {
@@ -1798,24 +1825,36 @@ impl Window {
         }
         let order = self.asked.order;
         let mut sorted = None;
-        let is_top = matches!(answer.found, Found::InFolder(None, _));
+        let is_top = answer.found.is_top();
         // The files in Home come after the drives, under their own heading.
         let recent = match &answer.found {
             Found::InFolder(None, entries) => entries.iter().position(|entry| !entry.is_dir),
             _ => None,
         };
-        let is_grid = self.settings.is_grid() && !is_top;
-        if is_top {
+        let is_grid = self.settings.is_grid() && !is_top && !in_space;
+        if in_space {
+            let muted = palette(ui).muted;
+            line(ui, header, columns.date, "Share".into(), muted, false);
+            line(ui, header, columns.size, "Space".into(), muted, true);
+        }
+        if is_top || in_space {
             line(
                 ui,
                 header,
                 columns.name,
-                if cfg!(windows) { "Drives" } else { "Places" }.into(),
+                if !is_top {
+                    "Name"
+                } else if cfg!(windows) {
+                    "Drives"
+                } else {
+                    "Places"
+                }
+                .into(),
                 palette(ui).muted,
                 false,
             );
         }
-        for (at, (key, by, title)) in SORT_KEYS.into_iter().enumerate().filter(|_| !is_top) {
+        for (at, (key, by, title)) in SORT_KEYS.into_iter().enumerate().filter(|_| !is_top && !in_space) {
             let column = [columns.name, columns.date, columns.size][at];
             let tip = format!("Sort by {} (Ctrl+{})", title.to_lowercase(), key.name());
             if draw_title(ui, header, column, title, by, order).on_hover_text(tip).clicked() {
@@ -1827,7 +1866,7 @@ impl Window {
         // An animation would go on to its old goal after the list was sorted another way.
         let mut area = ScrollArea::vertical().auto_shrink(false).animated(false);
         // Each list keeps its own place.
-        area = area.id_salt((&answer.wanted.place, &answer.wanted.text, is_grid));
+        area = area.id_salt((&answer.wanted.place, &answer.wanted.text, is_grid, in_space));
         let rows = answer.rows;
         if let Some(row) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(row * ROW);
@@ -2414,12 +2453,14 @@ struct About {
     spoken: String,
     /// Changes with the content of the file.
     version: (u64, Option<i64>),
+    /// How much of the open folder it takes, if that was asked for.
+    part: Option<f32>,
 }
 
 impl About {
     fn new(answer: &Answer, row: usize, look: &RowLook) -> Self {
         let Row { mut name, mut folder, size, modified, is_dir, hidden } = answer.found.row(row);
-        let is_top = matches!(answer.found, Found::InFolder(None, _));
+        let is_top = answer.found.is_top();
         let version = (size, modified);
         let mut free = None;
         if is_top {
@@ -2431,20 +2472,31 @@ impl About {
                 folder = path.parent().map(|parent| parent.display().to_string()).unwrap_or_default();
             }
         }
-        let size = match (is_dir, is_top) {
+        let mut size = match (is_dir, is_top) {
             (_, true) => free.unwrap_or_default(),
             (true, false) => "Folder".into(),
             (false, false) => text::size(size),
         };
+        let mut part = None;
+        let mut inside_it = String::new();
+        if let Found::InSpace(space) = &answer.found {
+            let share = space.row(row);
+            part = Some(space.part(row));
+            size = text::size(share.used);
+            inside_it = space::percent(space.part(row));
+            if is_dir {
+                inside_it += &format!(", {}", space::files(share.files));
+            }
+        }
         let modified = modified.map(process::local_time);
         let mut spoken = name.clone();
         let hidden_text = if hidden { "hidden" } else { "" };
         let inside = if folder.is_empty() { String::new() } else { format!("in {folder}") };
         let date = modified.map(text::date).unwrap_or_default();
-        for part in [&*size, &date, &inside, hidden_text].into_iter().filter(|part| !part.is_empty()) {
-            spoken = format!("{spoken}, {part}");
+        for one in [&*size, &inside_it, &date, &inside, hidden_text].into_iter().filter(|one| !one.is_empty()) {
+            spoken = format!("{spoken}, {one}");
         }
-        Self { name, folder, size, modified, is_dir, hidden, is_top, spoken, version }
+        Self { name, folder, size, modified, is_dir, hidden, is_top, spoken, version, part }
     }
 
     fn icon(&self) -> Icon {
@@ -2473,7 +2525,7 @@ fn draw_row(
     let selected = selection.contains(row);
     let about = About::new(answer, row, look);
     let icon = about.icon();
-    let About { name, folder, size, modified, is_dir, hidden, is_top, spoken, .. } = about;
+    let About { name, folder, size, modified, is_dir, hidden, is_top, spoken, part, .. } = about;
     // Without taking the focus, because the search box moves the selection.
     let response = ui.interact(place, ui.scope_id().with(row), row_sense(ui));
     response.widget_info(|| WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &spoken));
@@ -2506,6 +2558,12 @@ fn draw_row(
         }
         let opened = modified.map(|modified| text::when(modified, look.now)).unwrap_or_default();
         line(ui, place, (columns.date.0, columns.size.1), opened, colors.muted, true);
+        return response;
+    }
+    if let Some(part) = part {
+        name_line(ui, place, (left, columns.name.1), &name, ink, search);
+        space::draw_part(ui, place, columns.date, part);
+        line(ui, place, columns.size, size, colors.ink, true);
         return response;
     }
     name_line(ui, place, (left, columns.name.1), &name, ink, search);

@@ -53,7 +53,7 @@ impl Drive {
 
     /// What the file is like now. No names if it is gone.
     pub fn look_up(&self, file: u64) -> Change {
-        let gone = Change { file, names: Vec::new(), size: 0, modified: 0, is_dir: false };
+        let gone = Change { file, names: Vec::new(), size: 0, used: 0, modified: 0, is_dir: false };
         self.files.get(&file).cloned().unwrap_or(gone)
     }
 
@@ -66,8 +66,14 @@ impl Drive {
         while let Some((parent, file, folder)) = folders.pop() {
             let item = &self.files[&file];
             for name in item.names.iter().filter(|name| name.folder == folder) {
-                let entry =
-                    Entry { name: &name.name, parent, size: item.size, modified: item.modified, is_dir: item.is_dir };
+                let entry = Entry {
+                    name: &name.name,
+                    parent,
+                    size: item.size,
+                    used: item.used,
+                    modified: item.modified,
+                    is_dir: item.is_dir,
+                };
                 let id = builder.push(entry).unwrap();
                 reference.push(entry);
                 files.push(file);
@@ -137,7 +143,7 @@ impl Drive {
         if is_dir {
             self.inside.insert(file, BTreeSet::new());
         }
-        self.files.insert(file, Change { file, names, size, modified, is_dir });
+        self.files.insert(file, Change { file, names, size, used: size.next_multiple_of(4096), modified, is_dir });
         self.journal.push(file);
     }
 

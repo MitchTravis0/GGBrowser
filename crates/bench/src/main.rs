@@ -43,7 +43,7 @@ Usage: ggb-bench <command> [options]
                                                       Run the service until the stop file appears, or the
                                                       process with that number ends. Needs
                                                       administrator rights, except with --folder (Windows)
-  ask       --do ready|count|list|check|time|idle [--pipe NAME] [--own yes] [--out FILE] [--stop FILE] DRIVE...
+  ask       --do ready|count|list|check|time|space|idle [--pipe NAME] [--own yes] [--out FILE] [--stop FILE] DRIVE...
                                                       Try a running host as whoever runs this (Windows)
   scan      --out FILE [--threads N] [--method walk] [--buffer-kb 256] FOLDER...
                                                       Index real folders and save the result. The table
@@ -312,6 +312,17 @@ fn time(options: &Options) -> Outcome {
         let at = |percent: usize| ms(times[(times.len() * percent).div_ceil(100).max(1) - 1]);
         println!("search\t{text}\t{matches}\t{:.3}\t{:.3}", at(50), at(95));
     }
+    // As the service does it: for one user, with what is directly in the folder and the largest below.
+    let visible = index.visible(|_| true);
+    let mut times: Vec<_> = (0..samples + 2)
+        .map(|_| {
+            let start = Instant::now();
+            black_box(index.space(0, Some(&visible), |_| None, 2000, 4000));
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!("space\t{}\t{:.3}\t{:.3}", index.len(), ms(times[times.len() / 2]), ms(times[times.len() * 95 / 100]));
     if let Some((now, peak)) = memory::private() {
         println!("memory\t{:.1}\t{:.1}", mb(now), mb(peak));
     }
@@ -335,6 +346,7 @@ fn random_change(live: &Live, kind: &str, rng: &mut Rng, names: &mut Generator) 
         file: live.file(id),
         names: vec![Name { folder: parent, name: index.name(id).to_vec() }],
         size: index.size(id),
+        used: index.used(id),
         modified: index.modified(id) + 1,
         is_dir: index.is_dir(id),
     };
@@ -735,7 +747,7 @@ fn scan(options: &Options) -> Outcome {
         "table" => Box::new(NtfsTable {
             threads,
             buffer_bytes: options.number("buffer-kb", 256)? * 1024,
-            permissions: options.named.contains_key("permissions"),
+            details: options.named.contains_key("permissions"),
         }),
         _ => return Err("--method must be walk or table".into()),
     };
@@ -835,6 +847,7 @@ fn visible(options: &Options) -> Outcome {
             name: index.name(id),
             parent: index.parent(id).and_then(|parent| new_ids[parent as usize]),
             size: index.size(id),
+            used: index.used(id),
             modified: index.modified(id),
             is_dir: index.is_dir(id),
         };
@@ -989,8 +1002,9 @@ fn ask(options: &Options) -> Outcome {
         "list" => ask::list(&pipe, drive()?, options.file("walk").ok().as_deref(), &options.file("out")?),
         "check" => ask::check(&pipe, drive()?, options.number("folders", 1000)?),
         "time" => ask::time(&pipe, options.number("samples", 200)?.max(1)),
+        "space" => ask::space(&pipe),
         "idle" => ask::idle(&pipe, Duration::from_secs(options.number("seconds", 30)?)),
-        _ => Err("--do must be ready, count, list, check, time or idle".into()),
+        _ => Err("--do must be ready, count, list, check, time, space or idle".into()),
     }
 }
 

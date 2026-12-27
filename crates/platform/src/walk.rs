@@ -38,6 +38,8 @@ pub(crate) struct Item {
     pub name_end: usize,
     pub kind: Kind,
     pub size: u64,
+    /// Bytes on the drive. Windows only says that about files it opens, so there it is the size.
+    pub used: u64,
     pub modified: i64,
     /// Full path, for everything but files and links.
     pub path: Option<PathBuf>,
@@ -108,7 +110,7 @@ pub(crate) fn add_root(root: &Path, index: &mut IndexBuilder) -> Result<u32, Bui
             _ => os::name_bytes(part.as_os_str()).into_owned(),
         };
         let modified = fs::symlink_metadata(&path).map_or(0, |data| os::modified(&data));
-        parent = Some(index.push(Entry { name: &name, parent, size: 0, modified, is_dir: true })?);
+        parent = Some(index.push(Entry { name: &name, parent, size: 0, used: 0, modified, is_dir: true })?);
     }
     parent.ok_or(BuildError::BadName)
 }
@@ -131,7 +133,7 @@ fn visit<'s>(scope: &Scope<'s>, shared: &'s Shared, folder: PathBuf, id: u32) {
         let name = &listing.names[start..item.name_end];
         start = item.name_end;
         let is_dir = !matches!(item.kind, Kind::File | Kind::Link);
-        let entry = Entry { name, parent: Some(id), size: item.size, modified: item.modified, is_dir };
+        let entry = Entry { name, parent: Some(id), size: item.size, used: item.used, modified: item.modified, is_dir };
         let id = match index.push(entry) {
             Ok(id) => id,
             Err(problem) => {

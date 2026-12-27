@@ -30,7 +30,8 @@ mod os;
 #[cfg(target_os = "linux")]
 #[path = "linux/read.rs"]
 mod read;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod record;
 #[cfg(target_os = "linux")]
 #[path = "linux/subvolume.rs"]

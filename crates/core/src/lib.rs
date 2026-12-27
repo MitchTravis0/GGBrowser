@@ -10,6 +10,7 @@ mod live;
 mod order;
 mod query;
 mod search;
+mod space;
 mod store;
 mod visible;
 
@@ -19,5 +20,6 @@ pub use live::{Change, Found, Left, Live, Name, Seen};
 pub use order::{By, Order, Rank, natural};
 pub use query::{Query, QueryError};
 pub use search::Results;
+pub use space::Share;
 pub use store::LoadError;
 pub use visible::Visible;

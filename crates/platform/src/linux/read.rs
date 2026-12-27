@@ -16,6 +16,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat, fgetxattr, fstat
 use rustix::io::Errno;
 
 use crate::kernel::Handle;
+use crate::os::on_drive;
 use crate::subvolume::{Subvolumes, is_stub, number_in};
 
 /// Who may list a folder: its owner, group and mode, and its access list if it has one.
@@ -190,6 +191,7 @@ pub(crate) fn find(folder: &OwnedFd, number: u64, name: &CStr) -> Result<Option<
             Ok(Some(Found {
                 file,
                 size: if kind == FileType::RegularFile { data.st_size as u64 } else { 0 },
+                used: on_drive(&data),
                 modified: data.st_mtime,
                 is_dir,
             }))
@@ -255,8 +257,8 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn push(&mut self, name: &[u8], parent: Option<u32>, found: Found) -> Result<u32, BuildError> {
-        let Found { file, size, modified, is_dir } = found;
-        let id = self.index.push(Entry { name, parent, size, modified, is_dir })?;
+        let Found { file, size, used, modified, is_dir } = found;
+        let id = self.index.push(Entry { name, parent, size, used, modified, is_dir })?;
         self.files.push(file);
         Ok(id)
     }
@@ -290,7 +292,7 @@ pub(crate) fn read_all(
     for (i, part) in at.components().enumerate() {
         let file = if i == depth { top_look.file } else { number_above(i) };
         let modified = if i == depth { top_look.modified } else { 0 };
-        let found = Found { file, size: 0, modified, is_dir: true };
+        let found = Found { file, size: 0, used: 0, modified, is_dir: true };
         if i < depth {
             output.permissions.insert(file, ABOVE);
         }

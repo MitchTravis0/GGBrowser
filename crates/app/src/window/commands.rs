@@ -32,6 +32,9 @@ pub enum Do {
     OtherSide,
     Grid,
     Preview,
+    Space,
+    Largest,
+    Heat,
     SelectAll,
     SortName,
     SortSize,
@@ -46,7 +49,7 @@ pub enum Do {
     UpdatesOff,
 }
 
-const ALL: [(Do, &str, &str); 39] = [
+const ALL: [(Do, &str, &str); 42] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenInTab, "Open in a new tab", ""),
     (Do::ShowInFolder, "Show in its folder", "Ctrl+Enter"),
@@ -74,6 +77,9 @@ const ALL: [(Do, &str, &str); 39] = [
     (Do::OtherSide, "Go to the other side", "F6"),
     (Do::Grid, "Show as grid or list", "Ctrl+G"),
     (Do::Preview, "Preview, on or off", "Ctrl+P"),
+    (Do::Space, "Show what takes space, or the files", "F7"),
+    (Do::Largest, "Find the largest files here", ""),
+    (Do::Heat, "Color the map by file size, or by type", ""),
     (Do::SelectAll, "Select everything", "Ctrl+A"),
     (Do::SortName, "Sort by name", "Ctrl+1"),
     (Do::SortSize, "Sort by size", "Ctrl+2"),
@@ -98,10 +104,10 @@ const MENU: [&[Do]; 5] = [
 ];
 
 /// That of the space next to the files.
-const EMPTY_MENU: [&[Do]; 3] = [&[Do::NewFolder, Do::Paste], &[Do::SelectAll, Do::Refresh], &[Do::Pin]];
+const EMPTY_MENU: [&[Do]; 3] = [&[Do::NewFolder, Do::Paste], &[Do::SelectAll, Do::Refresh], &[Do::Space, Do::Pin]];
 
 /// Those that work everywhere, with their keys.
-const KEYS: [(Modifiers, Key, Do); 10] = [
+const KEYS: [(Modifiers, Key, Do); 11] = [
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N, Do::NewFolder),
     (Modifiers::COMMAND, Key::T, Do::NewTab),
     (Modifiers::COMMAND, Key::W, Do::CloseTab),
@@ -111,6 +117,7 @@ const KEYS: [(Modifiers, Key, Do); 10] = [
     (Modifiers::NONE, Key::F4, Do::Split),
     (Modifiers::NONE, Key::F5, Do::Refresh),
     (Modifiers::NONE, Key::F6, Do::OtherSide),
+    (Modifiers::NONE, Key::F7, Do::Space),
     (Modifiers::COMMAND, Key::D, Do::Pin),
 ];
 
@@ -150,14 +157,24 @@ impl Window {
             Do::CloseTab | Do::NextTab => self.tabs.len() > 1,
             Do::OtherSide => self.other.is_some(),
             Do::SelectAll => !self.is_welcome() && self.shown().is_some_and(|answer| !answer.found.is_empty()),
-            Do::SortName | Do::SortSize | Do::SortDate => !is_top,
+            Do::SortName | Do::SortSize | Do::SortDate => !is_top && !self.asked.is_space(),
             Do::SetUp => self.setup.is_some(),
             Do::RemoveSearch => self.can_remove_search(),
             Do::CheckUpdates => self.can_check_updates(),
             Do::UpdatesOn => self.updates.is_some() && self.settings.updates() != Some(true),
             Do::UpdatesOff => self.updates.is_some() && self.settings.updates() != Some(false),
             Do::ForgetOpened => !self.settings.recent().is_empty(),
-            Do::Home | Do::Refresh | Do::NewTab | Do::Split | Do::Grid | Do::Preview | Do::Look | Do::Bin => true,
+            Do::Home
+            | Do::Refresh
+            | Do::NewTab
+            | Do::Split
+            | Do::Grid
+            | Do::Preview
+            | Do::Space
+            | Do::Largest
+            | Do::Heat
+            | Do::Look
+            | Do::Bin => true,
         }
     }
 
@@ -201,6 +218,9 @@ impl Window {
                 self.reveal = Some(None);
             }
             Do::Preview => self.settings.edit(Edit::Preview(!self.settings.has_preview())),
+            Do::Space => self.change_space(),
+            Do::Largest => self.find_largest(),
+            Do::Heat => self.settings.edit(Edit::Heat(!self.settings.is_heat())),
             Do::SelectAll => {
                 let count = self.shown().map_or(0, |answer| answer.found.len());
                 self.selection.all(count);

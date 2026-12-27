@@ -130,6 +130,9 @@ impl Window {
             }
             self.is_setting_up = true;
             self.was_offered = true;
+            if self.asked.is_space() {
+                self.change_space();
+            }
             self.open(None, None);
         }
     }
@@ -316,14 +319,22 @@ impl Window {
 
     /// Instead of the results of a search everywhere, when there is no service. Whether it was drawn.
     pub(super) fn search_is_missing(&mut self, ui: &mut Ui) -> bool {
-        let is_everywhere = self.asked.is_search() && self.place.is_none();
+        let is_everywhere = self.asked.is_asked() && self.place.is_none();
         if !is_everywhere || self.answer.is_some() || self.searcher.is_missing() != Some(true) {
             return false;
         }
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("Searching everywhere needs a short setup").font(theme::strong(18.0)));
-            ui.label(egui::RichText::new("Until then, open a folder to search in it.").color(palette(ui).muted));
+            let (what, until) = if self.asked.is_space() {
+                (
+                    "Showing all drives at once needs a short setup",
+                    "Until then, open a folder to see what takes space in it.",
+                )
+            } else {
+                ("Searching everywhere needs a short setup", "Until then, open a folder to search in it.")
+            };
+            ui.label(egui::RichText::new(what).font(theme::strong(18.0)));
+            ui.label(egui::RichText::new(until).color(palette(ui).muted));
             ui.add_space(8.0);
             if self.can_set_up() && main_button(ui, "Set up search") {
                 self.pending = Some(Do::SetUp);

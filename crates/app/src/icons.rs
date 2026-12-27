@@ -32,6 +32,7 @@ pub enum Icon {
     Bin,
     More,
     Search,
+    Space,
 }
 
 /// By the end of the name, because looking into the file would take the drive.
@@ -211,6 +212,7 @@ fn lines(icon: Icon) -> (&'static [Line], &'static [(f32, f32, f32)]) {
         Icon::List => (&[&[(4.0, 6.0), (20.0, 6.0)], &[(4.0, 12.0), (20.0, 12.0)], &[(4.0, 18.0), (20.0, 18.0)]], &[]),
         Icon::Split => (&[FRAME, &[(12.0, 5.0), (12.0, 19.0)]], &[]),
         Icon::Panel => (&[FRAME, &[(15.0, 5.0), (15.0, 19.0)]], &[]),
+        Icon::Space => (&[FRAME, &[(13.0, 5.0), (13.0, 19.0)], &[(13.0, 13.0), (20.0, 13.0)]], &[]),
         Icon::Search => (&[&[(15.5, 15.5), (20.0, 20.0)]], &[(11.0, 11.0, 6.5)]),
         Icon::More => (&[&[(4.0, 8.0), (20.0, 8.0)], &[(4.0, 16.0), (14.0, 16.0)], &[(18.0, 14.0), (18.0, 18.0)]], &[]),
         Icon::Bin => (

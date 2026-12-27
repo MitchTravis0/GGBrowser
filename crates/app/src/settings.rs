@@ -26,6 +26,7 @@ struct Kept {
     look: Look,
     pins: Vec<PathBuf>,
     is_grid: bool,
+    is_heat: bool,
     no_preview: bool,
     /// Setting up search was offered, and the user has decided.
     is_welcomed: bool,
@@ -47,6 +48,8 @@ pub enum Edit {
     Pin(PathBuf),
     Unpin(PathBuf),
     Grid(bool),
+    /// Whether the map of what takes space shows sizes with its colours, and not kinds of files.
+    Heat(bool),
     Preview(bool),
     Opened(PathBuf, i64),
     ForgetOpened,
@@ -74,6 +77,7 @@ impl Kept {
             Edit::Pin(_) => {}
             Edit::Unpin(path) => self.pins.retain(|pin| pin != path),
             Edit::Grid(is_grid) => self.is_grid = *is_grid,
+            Edit::Heat(is_heat) => self.is_heat = *is_heat,
             Edit::Preview(is_shown) => self.no_preview = !is_shown,
             Edit::Opened(path, time) => {
                 self.recent.retain(|(old, _)| old != path);
@@ -112,6 +116,8 @@ impl Kept {
                 Some(("look", "system")) => kept.look = Look::System,
                 Some(("view", "grid")) => kept.is_grid = true,
                 Some(("view", "list")) => kept.is_grid = false,
+                Some(("map", "size")) => kept.is_heat = true,
+                Some(("map", "type")) => kept.is_heat = false,
                 Some(("welcomed", "yes")) => kept.is_welcomed = true,
                 Some(("updates", "automatic")) => kept.updates = Some(true),
                 Some(("updates", "manual")) => kept.updates = Some(false),
@@ -139,6 +145,9 @@ impl Kept {
         let view = if self.is_grid { "grid" } else { "list" };
         let preview = if self.no_preview { "off" } else { "on" };
         let mut text = format!("look {look}\nview {view}\npreview {preview}\n");
+        if self.is_heat {
+            text += "map size\n";
+        }
         if self.is_welcomed {
             text += "welcomed yes\n";
         }
@@ -222,6 +231,10 @@ impl Settings {
 
     pub fn is_grid(&self) -> bool {
         self.kept.is_grid
+    }
+
+    pub fn is_heat(&self) -> bool {
+        self.kept.is_heat
     }
 
     pub fn has_preview(&self) -> bool {
@@ -322,6 +335,7 @@ mod tests {
             first.edit(Edit::Up(a.clone()));
             first.edit(Edit::Down(b.clone()));
             first.edit(Edit::Look(Look::Dark));
+            first.edit(Edit::Heat(true));
         }
         fs::write(&file, fs::read_to_string(&file).unwrap() + "tabs 3\n").unwrap();
         {

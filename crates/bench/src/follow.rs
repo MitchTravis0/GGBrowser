@@ -48,8 +48,9 @@ fn walk_with_numbers(root: &Path) -> io::Result<(Index, Vec<u64>)> {
         let drive = index_path(path);
         let name = path.file_name().map_or(&drive[..2], |name| name.as_encoded_bytes());
         let size = if data.is_dir() { 0 } else { data.len() };
-        let id =
-            builder.push(Entry { name, parent, size, modified, is_dir: data.is_dir() }).map_err(io::Error::other)?;
+        let id = builder
+            .push(Entry { name, parent, size, used: size, modified, is_dir: data.is_dir() })
+            .map_err(io::Error::other)?;
         files.push(file_number(path)?);
         io::Result::Ok((id, data.is_dir()))
     };

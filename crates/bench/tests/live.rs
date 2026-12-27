@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use ggb_bench::drive::Drive;
 use ggb_bench::queries::{Kind, sample};
 use ggb_bench::rng::Rng;
-use ggb_core::{Change, Index, Live, Order, Query};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use ggb_core::{Change, Index, Live, Order, Query, Visible};
 
 type Found = (Vec<u8>, u64, i64);
 
@@ -25,6 +27,7 @@ fn assert_same(live: &Live, drive: &Drive, queries: usize, rng: &mut Rng) -> usi
     let index = live.index();
     assert_eq!((live.count(), live.waiting()), (drive.len(), 0));
     let visible = index.visible(|id| can_list(live.file(id)));
+    assert_space(live, &visible, rng);
     let go = AtomicBool::new(false);
     let mut matched = 0;
     for round in 0..queries {
@@ -55,6 +58,48 @@ fn assert_same(live: &Live, drive: &Drive, queries: usize, rng: &mut Rng) -> usi
         }
     }
     matched
+}
+
+/// Follows every file up to the folder. A file with several names counts at any one of them.
+fn assert_space(live: &Live, visible: &Visible, rng: &mut Rng) {
+    let index = live.index();
+    let folders: Vec<_> = (0..index.len() as u32).filter(|&id| index.is_dir(id) && visible.contains(id)).collect();
+    for at in [0, folders[rng.below(folders.len())]] {
+        let (mut size, mut files, mut counted) = ((0, 0), 0, HashSet::new());
+        let mut below = BTreeSet::new();
+        for id in (0..index.len() as u32).filter(|&id| visible.contains(id)) {
+            if std::iter::successors(Some(id), |&id| index.parent(id)).any(|above| above == at) {
+                below.insert(id);
+                files += u64::from(!index.is_dir(id));
+                if counted.insert(live.file(id)) {
+                    size = (size.0 + index.size(id), size.1 + index.used(id));
+                }
+            }
+        }
+        let all = live.space(at, visible, usize::MAX - 1, usize::MAX);
+        assert_eq!((all[0].size, all[0].used, all[0].files), (size.0, size.1, files));
+        let mut inside = BTreeMap::<u32, (u64, u64, u64)>::new();
+        for one in &all[1..] {
+            let folder = one.parent.unwrap();
+            assert_eq!(index.parent(one.id), Some(all[folder as usize].id));
+            let sum = inside.entry(folder).or_default();
+            *sum = (sum.0 + one.size, sum.1 + one.used, sum.2 + one.files);
+        }
+        // What isn't listed takes no space.
+        for (folder, sum) in inside {
+            let whole = all[folder as usize];
+            let own = index.used(whole.id);
+            assert!(sum.1 + own == whole.used && sum.2 <= whole.files, "{sum:?} in {whole:?}");
+        }
+        let ids: BTreeSet<_> = all.iter().map(|one| one.id).collect();
+        assert_eq!(ids.len(), all.len());
+        assert!(
+            ids.is_subset(&below)
+                && below.difference(&ids).all(|&id| index.used(id) == 0 || live.space(at, visible, 0, 1)[0].used > 0)
+        );
+        let few = live.space(at, visible, 5, 20);
+        assert!(few.len() <= 20 && few[1..].iter().zip(&all[1..]).take(5).all(|(a, b)| a == b));
+    }
 }
 
 /// Halfway through, the index can't be right yet, but it must hold together.

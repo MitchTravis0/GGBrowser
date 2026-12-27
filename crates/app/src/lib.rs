@@ -25,6 +25,7 @@ pub mod search;
 pub mod selection;
 pub mod settings;
 pub mod setup;
+pub mod space;
 mod text;
 mod theme;
 pub mod trash;

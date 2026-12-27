@@ -1,7 +1,7 @@
 //! Keeps the index and answers searches from programs on this computer.
 //!
 //! It may read more than the people who ask, so it must never tell anyone about a file that they
-//! could not find by browsing. Only `session` searches, and only with `search_visible`.
+//! could not find by browsing. Only `session` searches and adds up, and only what is `Visible`.
 
 #[cfg_attr(windows, path = "windows/access.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/access.rs")]

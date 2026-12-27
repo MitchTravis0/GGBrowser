@@ -327,7 +327,8 @@ mod tests {
                 }
                 None => (None, path),
             };
-            let entry = Entry { name, parent, size: i as u64 * 100, modified: i as i64 * 86_400, is_dir };
+            let entry =
+                Entry { name, parent, size: i as u64 * 100, used: i as u64 * 100, modified: i as i64 * 86_400, is_dir };
             let id = builder.push(entry).unwrap();
             if is_dir {
                 folders.push((path, id));
@@ -421,7 +422,7 @@ mod tests {
     fn linux_root() {
         let mut builder = IndexBuilder::default();
         for (name, parent) in [("/", None), ("home", Some(0)), ("me", Some(1))] {
-            let entry = Entry { name: name.as_bytes(), parent, size: 0, modified: 0, is_dir: true };
+            let entry = Entry { name: name.as_bytes(), parent, size: 0, used: 0, modified: 0, is_dir: true };
             builder.push(entry).unwrap();
         }
         let index = builder.finish().unwrap().0;
@@ -457,7 +458,7 @@ mod tests {
         let mut builder = IndexBuilder::with_capacity(4);
         let things = [(5, i64::MIN, false), (0, 0, true), (0, -1, false), (u64::MAX, i64::MAX, false)];
         for (size, modified, is_dir) in things {
-            builder.push(Entry { name: b"a", parent: None, size, modified, is_dir }).unwrap();
+            builder.push(Entry { name: b"a", parent: None, size, used: size, modified, is_dir }).unwrap();
         }
         let index = builder.finish().unwrap().0;
         let sorted = |by, is_down| {

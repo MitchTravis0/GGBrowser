@@ -447,9 +447,11 @@ fn enter_on_the_best_result() {
     let whole = folder.0.join("a");
     for part in whole.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let name = part.file_name().unwrap_or(part.as_os_str()).to_str().unwrap().trim_end_matches('\\');
-        parent = Some(index.push(Entry { name: name.as_bytes(), parent, size: 0, modified: 0, is_dir: true }).unwrap());
+        parent = Some(
+            index.push(Entry { name: name.as_bytes(), parent, size: 0, used: 0, modified: 0, is_dir: true }).unwrap(),
+        );
     }
-    index.push(Entry { name: b"one.txt", parent, size: 1, modified: 0, is_dir: false }).unwrap();
+    index.push(Entry { name: b"one.txt", parent, size: 1, used: 1, modified: 0, is_dir: false }).unwrap();
     let file = folder.0.join("test.ggb");
     index.finish().unwrap().0.save(&file).unwrap();
     let mut user = User::with_source(None, Source::File(file));
@@ -1170,10 +1172,12 @@ fn delete_in_the_text() {
     let mut parent = None;
     for part in folder.0.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let name = part.file_name().unwrap_or(part.as_os_str()).to_str().unwrap().trim_end_matches('\\');
-        parent = Some(index.push(Entry { name: name.as_bytes(), parent, size: 0, modified: 0, is_dir: true }).unwrap());
+        parent = Some(
+            index.push(Entry { name: name.as_bytes(), parent, size: 0, used: 0, modified: 0, is_dir: true }).unwrap(),
+        );
     }
     // An old date, so the file in the list isn't the one on the drive.
-    index.push(Entry { name: b"one.txt", parent, size: 1, modified: 0, is_dir: false }).unwrap();
+    index.push(Entry { name: b"one.txt", parent, size: 1, used: 1, modified: 0, is_dir: false }).unwrap();
     let saved = folder.0.join("test.ggb");
     index.finish().unwrap().0.save(&saved).unwrap();
     let mut user = User::with_source(None, Source::File(saved));
@@ -1273,7 +1277,7 @@ fn sorting_a_search() {
     let count = 5000u32;
     let mut builder = IndexBuilder::with_capacity(count as usize + 2);
     let names: Vec<_> = (0..count).map(|i| format!("f{i}")).collect();
-    let entry = |name, parent, size, is_dir| Entry { name, parent, size, modified: 0, is_dir };
+    let entry = |name, parent, size, is_dir| Entry { name, parent, size, used: size, modified: 0, is_dir };
     builder.push(entry(b"C:", None, 0, true)).unwrap();
     let size = |i: u32| u64::from(i * 7919 % count);
     for (i, name) in (0..count).zip(&names) {
@@ -1781,7 +1785,7 @@ fn problems_and_questions_by_keyboard() {
 #[test]
 fn a_search_by_keyboard() {
     let folder = Folder::new("aloud-search");
-    let entry = |name, parent, size, is_dir| Entry { name, parent, size, modified: 0, is_dir };
+    let entry = |name, parent, size, is_dir| Entry { name, parent, size, used: size, modified: 0, is_dir };
     let mut builder = IndexBuilder::default();
     builder.push(entry(b"C:", None, 0, true)).unwrap();
     builder.push(entry(b"report small", Some(0), 1, false)).unwrap();
@@ -1833,7 +1837,7 @@ fn showing_a_result_in_the_same_folder() {
     let root = folder.0.clone();
     (0..3).for_each(|i| fs::write(root.join(format!("file{i}")), "").unwrap());
     let mut builder = IndexBuilder::default();
-    let entry = |name, parent, is_dir| Entry { name, parent, size: 0, modified: 0, is_dir };
+    let entry = |name, parent, is_dir| Entry { name, parent, size: 0, used: 0, modified: 0, is_dir };
     let mut parent = None;
     for part in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let name = part.file_name().unwrap_or(part.as_os_str()).to_str().unwrap().trim_end_matches('\\');
@@ -2152,7 +2156,14 @@ fn tabs() {
 }
 
 fn index(folder: &Path) -> Source {
-    let entry = |name, size, is_dir: bool| Entry { name, parent: (!is_dir).then_some(0), size, modified: 0, is_dir };
+    let entry = |name, size, is_dir: bool| Entry {
+        name,
+        parent: (!is_dir).then_some(0),
+        size,
+        used: size,
+        modified: 0,
+        is_dir,
+    };
     let mut builder = IndexBuilder::default();
     builder.push(entry(b"C:", 0, true)).unwrap();
     builder.push(entry(b"report.pdf", 10, false)).unwrap();
@@ -3108,4 +3119,143 @@ fn updates_only_as_the_user_wants() {
     let (mut user, updater) = start();
     idle(&mut user);
     assert!(unused(&updater));
+}
+
+/// An index with this folder and what is in it. Sizes are made up.
+fn index_of(folder: &Path, items: &[(&str, Option<usize>, u64, bool)]) -> PathBuf {
+    let mut index = IndexBuilder::default();
+    let mut parent = None;
+    for part in folder.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let name = part.file_name().unwrap_or(part.as_os_str()).to_str().unwrap().trim_end_matches('\\');
+        let entry = Entry { name: name.as_bytes(), parent, size: 0, used: 0, modified: 0, is_dir: true };
+        parent = Some(index.push(entry).unwrap());
+    }
+    let mut made = Vec::new();
+    for &(name, inside, size, is_dir) in items {
+        let parent = inside.map_or(parent, |inside| Some(made[inside]));
+        let entry = Entry { name: name.as_bytes(), parent, size, used: size, modified: 0, is_dir };
+        made.push(index.push(entry).unwrap());
+    }
+    let saved = folder.join("test.ggb");
+    index.finish().unwrap().0.save(&saved).unwrap();
+    saved
+}
+
+#[test]
+fn what_takes_space() {
+    let folder = Folder::new("space");
+    let root = folder.0.clone();
+    make(&root);
+    let items = [
+        ("c", None, 0, true),
+        ("a", None, 0, true),
+        ("b", Some(1), 0, true),
+        ("deep.txt", Some(2), 600 << 20, false),
+        ("one.txt", Some(1), 100 << 20, false),
+        ("movie.mp4", None, 300 << 20, false),
+    ];
+    let saved = index_of(&root, &items);
+    let mut user = User::with_source(Some(root.clone()), Source::File(saved));
+    let in_space = |window: &Window| window.shown().is_some_and(|answer| matches!(answer.found, Found::InSpace(_)));
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::F7, NONE);
+    user.wait("what takes space", in_space);
+    assert_eq!(user.names(), ["a", "movie.mp4", "c"]);
+    // The same thing is still selected, though it is in another row.
+    assert_eq!(user.selected().as_deref(), Some("a"));
+    assert!(user.window.status().starts_with("1000 MB in 3 files"), "{}", user.window.status());
+    for text in ["70 %", "30 %", "0 %", "700 MB", "Video", "Documents"] {
+        user.find_text(text);
+    }
+    // The colours can show sizes instead.
+    user.window.run(Do::Heat, &user.ctx.clone());
+    user.frame(Vec::new());
+    for text in ["Under 1 MB", "Over 10 GB"] {
+        user.find_text(text);
+    }
+    let by_type = user.find_text("By type");
+    user.mouse(by_type, PointerButton::Primary);
+    user.frame(Vec::new());
+    user.find_text("Documents");
+    // So that the clicks below don't count as more of the same.
+    std::thread::sleep(Duration::from_millis(700));
+    // The order is fixed, and nothing asks for another.
+    user.press(Key::Num1, Modifiers::COMMAND);
+    assert_eq!(user.names()[0], "a");
+
+    // Folders open the same way, by key and in the map.
+    user.press(Key::Enter, NONE);
+    user.wait("the folder", |window| in_space(window) && window.place() == Some(&root.join("a")));
+    assert_eq!(user.names(), ["b", "one.txt"]);
+    user.press(Key::ArrowUp, ALT);
+    user.wait("the folder above", |window| in_space(window) && window.place() == Some(&root));
+    assert_eq!(user.selected().as_deref(), Some("a"));
+
+    // Names in the map are smaller than those in the list, but the same text, so look for one that only it has.
+    let deep = user.find_text("deep.txt") + vec2(0.0, 30.0);
+    user.press(Key::ArrowDown, NONE);
+    assert_eq!(user.selected().as_deref(), Some("movie.mp4"));
+    user.mouse(deep, PointerButton::Primary);
+    assert_eq!(user.selected().as_deref(), Some("a"));
+    user.mouse(deep, PointerButton::Primary);
+    user.wait("the folder of the file", |window| in_space(window) && window.place() == Some(&root.join("a/b")));
+    assert_eq!(user.selected().as_deref(), Some("deep.txt"));
+    assert!(user.opened.lock().unwrap().is_empty());
+
+    // A search takes its place, and gives it back.
+    user.type_text("movie");
+    user.wait("a result", |window| window.shown().is_some_and(|answer| matches!(answer.found, Found::InFile(..))));
+    user.press(Key::Escape, NONE);
+    user.wait("what takes space again", in_space);
+    // Back goes through all of it, to the files.
+    for _ in 0..4 {
+        user.press(Key::ArrowLeft, ALT);
+    }
+    user.wait("the files", |window| window.shown().is_some_and(|answer| matches!(answer.found, Found::InFolder(..))));
+    assert_eq!(user.window.place(), Some(&*root));
+
+    // Drives aren't deleted, here neither.
+    for _ in 0..root.ancestors().count() {
+        user.press(Key::ArrowUp, ALT);
+    }
+    user.press(Key::F7, NONE);
+    user.wait("the drives", |window| in_space(window) && window.place().is_none());
+    assert_eq!(user.names().len(), 1);
+    user.press(Key::ArrowDown, NONE);
+    for modifiers in [NONE, Modifiers::SHIFT] {
+        user.press(Key::Delete, modifiers);
+        assert_eq!(user.window.status(), "Drives can't be deleted.");
+    }
+
+    let ctx = user.ctx.clone();
+    user.window.run(Do::Largest, &ctx);
+    user.wait("the largest", |window| window.shown().is_some_and(|answer| answer.found.len() == 2));
+    assert_eq!(user.names(), ["deep.txt", "movie.mp4"]);
+}
+
+/// On a drive without an index, the folder is read. What is deleted is gone from the sums.
+#[test]
+fn space_without_a_service() {
+    let folder = Folder::new("space-deleting");
+    let root = folder.0.clone();
+    make(&root);
+    let mut user = User::new(Some(root.clone()));
+    user.press(Key::F7, NONE);
+    let total = |window: &Window| match &window.shown()?.found {
+        Found::InSpace(space) => Some((space.row(0).size, space.total().1)),
+        _ => None,
+    };
+    user.wait("the sums", |window| total(window) == Some((2004, 203)));
+    assert_eq!(user.names().len(), 202);
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::Enter, NONE);
+    user.wait("the folder", |window| total(window).is_some() && window.place() == Some(&root.join("a")));
+    let row = user.names().iter().position(|name| name == "two.txt").unwrap();
+    for _ in 0..=row {
+        user.press(Key::ArrowDown, NONE);
+    }
+    assert_eq!(user.selected().as_deref(), Some("two.txt"));
+    user.press(Key::Delete, NONE);
+    user.wait("less", |window| total(window).is_some_and(|(_, files)| files == 2));
+    assert!(!root.join("a/two.txt").exists());
 }

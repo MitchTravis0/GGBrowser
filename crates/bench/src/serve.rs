@@ -62,6 +62,32 @@ pub fn run(folder: &Path, rounds: usize, seed: u64) -> Outcome {
     result
 }
 
+/// What takes space must add up to the same files that a search finds, and name no others.
+fn check_space(client: &mut Client, root: &[u8], results: &Results) -> Outcome {
+    let Reply::Space(shares) = client.ask(&Request::Space { place: root.to_vec(), limit: u32::MAX })? else {
+        return Err("no answer about space".into());
+    };
+    let files = || results.items.iter().filter(|item| !item.is_dir);
+    let expected = (files().map(|item| item.size).sum::<u64>(), files().count() as u64);
+    let Some(top) = shares.first() else {
+        return if results.items.is_empty() { Ok(()) } else { Err("nothing takes space".into()) };
+    };
+    if (top.size, top.files) != expected {
+        return Err(format!("{:?} instead of {expected:?} bytes and files", (top.size, top.files)).into());
+    }
+    let mut paths = vec![top.name.clone()];
+    for share in &shares[1..] {
+        let parent = share.parent.ok_or("two folders at the top")? as usize;
+        paths.push([&paths[parent][..], &share.name].join(&b'\\'));
+    }
+    let known: BTreeSet<_> = results.items.iter().map(|item| &item.path).collect();
+    match paths[1..].iter().find(|path| !known.contains(path)) {
+        Some(path) => Err(format!("{} is not for them", String::from_utf8_lossy(path)).into()),
+        None if paths[0] != root => Err("another folder answered".into()),
+        None => Ok(()),
+    }
+}
+
 impl Test {
     fn start(&self) -> Outcome<Service> {
         let drive = String::from_utf8(index_path(&self.root)[..2].to_vec())?;
@@ -188,6 +214,7 @@ impl Test {
             if search(client, &self.inside(), 0)?.total != results.total {
                 return Err(format!("{name} got another count without results").into());
             }
+            check_space(client, &index_path(&self.root), &results).map_err(|why| format!("{name}: {why}"))?;
             // This account, the first, sees everything.
             self.shown += if connected == 1 { 0 } else { actual.len() };
             self.hidden += all.len() - actual.len();

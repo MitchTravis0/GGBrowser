@@ -28,6 +28,9 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, all: &str, now: &mut Option<T>, choi
 
 impl Window {
     pub(super) fn filters(&mut self, ui: &mut Ui) {
+        if self.wanted().is_space() {
+            return self.space_line(ui);
+        }
         if !self.wanted().is_search() {
             return;
         }

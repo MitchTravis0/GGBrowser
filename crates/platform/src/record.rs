@@ -26,6 +26,8 @@ pub(crate) struct Details {
     /// Folder and name, one for each hard link.
     pub names: Vec<(u64, Vec<u16>)>,
     pub size: u64,
+    /// Bytes on the drive, with everything that belongs to the file or folder.
+    pub used: u64,
     pub modified: i64,
     /// A folder that can be entered, so not a link to one.
     pub is_dir: bool,
@@ -62,6 +64,7 @@ pub(crate) fn look_up(reference: u64, get: &mut dyn FnMut(u64) -> io::Result<Opt
             };
             whole.names.extend(part.names);
             whole.size = whole.size.or(part.size);
+            whole.used = whole.used.saturating_add(part.used);
             whole.tag = whole.tag.or(part.tag);
         }
         if complete {
@@ -81,6 +84,7 @@ struct Record {
     base: u64,
     names: Vec<(u64, u8, Vec<u16>)>,
     size: Option<u64>,
+    used: u64,
     modified: u64,
     permissions: u32,
     /// Says what kind of link this is, if any.
@@ -127,6 +131,7 @@ impl Record {
             let start = usize::from(u16_at(attribute, 0x14)?);
             attribute.get(start..start.checked_add(u32_at(attribute, 0x10)? as usize)?)?
         };
+        self.used = self.used.saturating_add(on_drive(kind, attribute).unwrap_or(0));
         match kind {
             0x10 => {
                 self.modified = u64_at(content, 8)?;
@@ -143,7 +148,7 @@ impl Record {
                     if length < 0x18 {
                         return None;
                     }
-                    if [0x30, 0x80, 0xC0].contains(&u32_at(content, at)?) && !self.others.contains(&other) {
+                    if [0x30, 0x80, 0xA0, 0xC0].contains(&u32_at(content, at)?) && !self.others.contains(&other) {
                         self.others.push(other);
                     }
                     at += length;
@@ -172,11 +177,47 @@ impl Record {
         Details {
             names: names.map(|(folder, _, name)| (folder, name)).filter(|(_, name)| !name.is_empty()).collect(),
             size: if link || self.folder { 0 } else { self.size.unwrap_or(0) },
+            used: self.used,
             modified: unix_seconds(self.modified),
             is_dir: self.folder && !link,
             permissions: self.permissions,
         }
     }
+}
+
+/// How much of the drive an attribute takes. Only contents and lists of folders count, because the rest of a file is in
+/// the table itself.
+fn on_drive(kind: u32, attribute: &[u8]) -> Option<u64> {
+    const PACKED: u16 = 0x80FF;
+    // Small contents are in the table too. Of large ones, the first piece says how much all pieces take.
+    if ![0x80, 0xA0].contains(&kind) || attribute.get(8) == Some(&0) || u64_at(attribute, 0x10)? != 0 {
+        return None;
+    }
+    // Contents that are compressed or have holes only get part of the space that is set aside for them.
+    let is_packed = u16_at(attribute, 0x0C)? & PACKED != 0;
+    u64_at(attribute, if is_packed { 0x40 } else { 0x28 })
+}
+
+/// The number of the file that a record belongs to, and how much of the drive this record says it takes.
+pub(crate) fn used(record: &[u8], number_of_record: u64) -> Option<(u64, u64)> {
+    if record.get(..4)? != b"FILE" || u16_at(record, 0x16)? & 1 == 0 {
+        return None;
+    }
+    let base = number(u64_at(record, 0x20)?);
+    let mut at = usize::from(u16_at(record, 0x14)?);
+    let mut used = 0u64;
+    while let Some(kind) = u32_at(record, at)
+        && kind != u32::MAX
+    {
+        let length = u32_at(record, at + 4)? as usize;
+        let attribute = record.get(at..at.checked_add(length)?)?;
+        if length < 0x18 {
+            return None;
+        }
+        used = used.saturating_add(on_drive(kind, attribute).unwrap_or(0));
+        at += length;
+    }
+    Some((if base == 0 { number_of_record } else { base }, used))
 }
 
 /// On the disk, NTFS swaps out the last two bytes of every 512. Windows has normally put them
@@ -289,7 +330,7 @@ mod tests {
             [basics(260), name(5, 2, "LONGNA~1.TXT"), name(5, 1, "long name.txt"), attribute(0x80, b"hello")];
         let found = details(find(&[(100, record(3, 1, 0, &attributes))]));
         let names = vec![(5, utf16("long name.txt"))];
-        assert_eq!(found, Details { names, size: 5, modified: 5, is_dir: false, permissions: 260 });
+        assert_eq!(found, Details { names, size: 5, used: 0, modified: 5, is_dir: false, permissions: 260 });
     }
 
     #[test]
@@ -332,9 +373,19 @@ mod tests {
         let mut later = large.clone();
         later[0x10] = 9;
         later[0x30] = 1;
-        let part = record(9, 1, FILE, &[name(6, 1, "b"), later, large]);
+        large[0x28..0x30].copy_from_slice(&12_349_440u64.to_le_bytes());
+        // Another stream, with holes: only what is there counts.
+        let mut holes = large.clone();
+        holes[9] = 1;
+        holes[0x0D] = 0x80;
+        holes[0x40..0x48].copy_from_slice(&4096u64.to_le_bytes());
+        let part = record(9, 1, FILE, &[name(6, 1, "b"), later, large, holes]);
+        assert_eq!(used(&part, 200), Some((100, 12_353_536)));
+        assert_eq!(used(&base, 100), Some((100, 0)));
+        assert_eq!(used(&record(9, 0, FILE, &[]), 200), None);
         let found = details(find(&[(100, base.clone()), (200, part)]));
         assert_eq!((found.names, found.size), (vec![(5, utf16("a")), (6, utf16("b"))], 12_345_678));
+        assert_eq!(found.used, 12_353_536);
         // The other record now belongs to another file, or is gone.
         assert_eq!(find(&[(100, base.clone()), (200, record(10, 1, 55, &[]))]), Found::Unclear);
         assert_eq!(find(&[(100, base)]), Found::Unclear);
@@ -345,10 +396,12 @@ mod tests {
         let good = record(3, 1, 0, &[basics(1), list(&[(0x30, FILE)]), name(5, 1, "abc"), attribute(0x80, b"x")]);
         for at in 0..400 {
             find(&[(100, good[..at].to_vec())]);
+            used(&good[..at], 100);
             for value in [0, 1, 0x7F, 0xFF] {
                 let mut bad = good.clone();
                 bad[at] = value;
                 restore_sector_ends(&mut bad);
+                used(&bad, 100);
                 find(&[(100, bad)]);
             }
         }

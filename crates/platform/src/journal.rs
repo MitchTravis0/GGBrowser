@@ -301,7 +301,14 @@ impl Journal {
             let details = match &table.found[&file] {
                 Found::File(details) => details,
                 Found::Gone => {
-                    updates.changes.push(Change { file, names: Vec::new(), size: 0, modified: 0, is_dir: false });
+                    updates.changes.push(Change {
+                        file,
+                        names: Vec::new(),
+                        size: 0,
+                        used: 0,
+                        modified: 0,
+                        is_dir: false,
+                    });
                     continue;
                 }
                 Found::Unclear => {
@@ -312,7 +319,7 @@ impl Journal {
             if details.is_dir {
                 updates.permissions.push((file, details.permissions));
             }
-            let (size, is_dir) = (details.size, details.is_dir);
+            let (size, used, is_dir) = (details.size, details.used, details.is_dir);
             let mut modified = details.modified;
             if is_dir {
                 // A folder's record can keep an old date until something opens the folder, and can even
@@ -336,7 +343,7 @@ impl Journal {
                     }
                 }
             }
-            updates.changes.push(Change { file, names, size, modified, is_dir });
+            updates.changes.push(Change { file, names, size, used, modified, is_dir });
         }
         Ok(updates)
     }

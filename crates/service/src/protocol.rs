@@ -16,10 +16,16 @@ pub const FULL_REPLY: usize = 4 << 20;
 const LONGEST_REPLY: usize = FULL_REPLY + (1 << 20);
 /// Most results that one search returns.
 pub const MOST_RESULTS: u32 = 10_000;
+/// Most files and folders in an answer about space.
+pub const MOST_SHARES: u32 = 10_000;
 
 const SEARCH: u8 = 1;
 const STATUS: u8 = 2;
+const SPACE: u8 = 3;
 const REFUSED: u8 = 0;
+
+/// Stands for the folder of something that isn't in one.
+const NO_FOLDER: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -30,6 +36,12 @@ pub enum Request {
         order: Order,
     },
     Status,
+    /// What takes the most space in a folder, or on each drive if there is no path. At most `MOST_SHARES` are
+    /// returned, whatever the limit.
+    Space {
+        place: Vec<u8>,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +50,24 @@ pub enum Reply {
     Refused(String),
     Results(Results),
     Status(Vec<Drive>),
+    /// Each comes after the folder it is in. Empty if there is no such folder that this user may see.
+    Space(Vec<Share>),
+}
+
+/// A file or folder, with everything in it that this user may see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    /// The place of its folder in the list. The folder that was asked for has none, and neither do drives.
+    pub parent: Option<u32>,
+    /// See `Item::path`. For the first folder and for drives, the whole path.
+    pub name: Vec<u8>,
+    pub size: u64,
+    /// Bytes on the drive.
+    pub used: u64,
+    pub files: u64,
+    /// Seconds since 1970.
+    pub modified: i64,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,6 +178,11 @@ impl Request {
                 message.extend(text.as_bytes());
             }
             Self::Status => message.push(STATUS),
+            Self::Space { place, limit } => {
+                message.push(SPACE);
+                message.extend(limit.to_le_bytes());
+                message.extend(place);
+            }
         }
         send(out, message)
     }
@@ -164,6 +199,7 @@ impl Request {
                 Self::Search { order, limit: parts.u32()?, text: parts.rest_as_text()? }
             }
             STATUS => Self::Status,
+            SPACE => Self::Space { limit: parts.u32()?, place: std::mem::take(&mut parts.0).to_vec() },
             _ => return Err(damaged()),
         };
         parts.end()?;
@@ -197,6 +233,18 @@ impl Reply {
                 for drive in drives {
                     message.extend([drive.state as u8, drive.name.len() as u8]);
                     message.extend(drive.name.as_bytes());
+                }
+            }
+            Self::Space(shares) => {
+                message.push(SPACE);
+                for share in shares {
+                    message.push(share.is_dir.into());
+                    message.extend(share.parent.unwrap_or(NO_FOLDER).to_le_bytes());
+                    for number in [share.size, share.used, share.files, share.modified as u64] {
+                        message.extend(number.to_le_bytes());
+                    }
+                    message.extend((share.name.len() as u32).to_le_bytes());
+                    message.extend(&share.name);
                 }
             }
         }
@@ -234,6 +282,21 @@ impl Reply {
                 }
                 Self::Status(drives)
             }
+            SPACE => {
+                let mut shares = Vec::<Share>::new();
+                while !parts.0.is_empty() {
+                    let is_dir = parts.u8()? != 0;
+                    let parent = Some(parts.u32()?).filter(|&parent| parent != NO_FOLDER);
+                    if parent.is_some_and(|parent| !shares.get(parent as usize).is_some_and(|folder| folder.is_dir)) {
+                        return Err(damaged());
+                    }
+                    let (size, used, files, modified) = (parts.u64()?, parts.u64()?, parts.u64()?, parts.u64()? as i64);
+                    let length = parts.u32()? as usize;
+                    let name = parts.bytes(length)?.to_vec();
+                    shares.push(Share { parent, name, size, used, files, modified, is_dir });
+                }
+                Self::Space(shares)
+            }
             _ => return Err(damaged()),
         };
         parts.end()?;
@@ -247,15 +310,29 @@ mod tests {
 
     fn requests() -> Vec<Request> {
         let search = |order| Request::Search { text: "größe ext:txt".into(), limit: 7, order };
-        Order::ALL.into_iter().map(search).chain([Request::Status]).collect()
+        Order::ALL
+            .into_iter()
+            .map(search)
+            .chain([Request::Status, Request::Space { place: b"C:\\a".to_vec(), limit: 9 }])
+            .collect()
     }
 
     fn replies() -> Vec<Reply> {
+        let share = |parent, is_dir| Share {
+            parent,
+            name: b"C:".to_vec(),
+            size: 1 << 40,
+            used: 3,
+            files: 2,
+            modified: -5,
+            is_dir,
+        };
         let item = |path: &[u8]| Item { path: path.to_vec(), size: 1 << 40, modified: -5, is_dir: true };
         vec![
             Reply::Refused("no".into()),
             Reply::Results(Results { total: 9, missing_drives: 1, items: vec![item(b"C:\\a"), item(b"\xED\xA0\x80")] }),
             Reply::Status(vec![Drive { name: "C:".into(), state: DriveState::Failed }]),
+            Reply::Space(vec![share(None, true), share(Some(0), true), share(Some(1), false)]),
         ]
     }
 

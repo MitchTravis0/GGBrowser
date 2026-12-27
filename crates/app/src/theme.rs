@@ -20,6 +20,12 @@ pub struct Palette {
     pub soft: Color32,
     pub popup: Color32,
     pub red: Color32,
+    /// On the map of what takes space, in the order of `Group`. So many can't all be told apart by everyone, so
+    /// pointing at one in the legend shows where it is.
+    pub groups: [Color32; 9],
+    /// The same for sizes, from small to large. Each is darker than the one before (lighter in the dark look), so
+    /// they work without seeing the colours.
+    pub heat: [Color32; 6],
 }
 
 const fn rgb(value: u32) -> Color32 {
@@ -38,6 +44,18 @@ const LIGHT: Palette = Palette {
     soft: rgb(0xc9e8df),
     popup: rgb(0xffffff),
     red: rgb(0xb3261e),
+    groups: [
+        rgb(0x257de0),
+        rgb(0xf47230),
+        rgb(0x00b894),
+        rgb(0xf2a600),
+        rgb(0xee7fac),
+        rgb(0x008a17),
+        rgb(0x6a4ce2),
+        rgb(0xec4647),
+        rgb(0xa9b5b1),
+    ],
+    heat: [rgb(0xfbe3a0), rgb(0xfcc056), rgb(0xf79433), rgb(0xe2601f), rgb(0xb5301c), rgb(0x751528)],
 };
 
 const DARK: Palette = Palette {
@@ -52,6 +70,18 @@ const DARK: Palette = Palette {
     soft: rgb(0x1f4a40),
     popup: rgb(0x1c2220),
     red: rgb(0xff9d94),
+    groups: [
+        rgb(0x338ced),
+        rgb(0xe76624),
+        rgb(0x00a888),
+        rgb(0xd28e05),
+        rgb(0xe24d8b),
+        rgb(0x0aac23),
+        rgb(0x9887ef),
+        rgb(0xeb6263),
+        rgb(0x5a6864),
+    ],
+    heat: [rgb(0x57222c), rgb(0x8c2a26), rgb(0xc0431f), rgb(0xe8702a), rgb(0xf8a848), rgb(0xffe39a)],
 };
 
 pub fn palette(ui: &Ui) -> &'static Palette {

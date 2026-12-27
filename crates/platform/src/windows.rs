@@ -73,6 +73,8 @@ pub fn list(folder: &Path, _: &FileSystem) -> io::Result<Listing> {
             name_end: listing.names.len(),
             kind,
             size: if kind == Kind::File { data.file_size() } else { 0 },
+            // What is only in the cloud takes nothing.
+            used: if kind == Kind::File && !recall { data.file_size() } else { 0 },
             modified: modified(&data),
             path: (!matches!(kind, Kind::File | Kind::Link)).then(|| entry.path()),
         });

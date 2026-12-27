@@ -322,7 +322,8 @@ pub fn list(pipe: &Pipe, drive: &str, walk: Option<&Path>, out: &Path) -> Outcom
     let sorted: BTreeMap<_, _> = found.into_iter().collect();
     let mut builder = IndexBuilder::default();
     let mut folders = HashMap::<Vec<u8>, u32>::new();
-    let top = builder.push(Entry { name: drive.as_bytes(), parent: None, size: 0, modified: 0, is_dir: true })?;
+    let top =
+        builder.push(Entry { name: drive.as_bytes(), parent: None, size: 0, used: 0, modified: 0, is_dir: true })?;
     folders.insert(drive.as_bytes().to_vec(), top);
     let mut orphans = 0;
     for (path, item) in &sorted {
@@ -335,6 +336,7 @@ pub fn list(pipe: &Pipe, drive: &str, walk: Option<&Path>, out: &Path) -> Outcom
             name: &path[cut + 1..],
             parent: Some(parent),
             size: item.size,
+            used: item.size,
             modified: item.modified,
             is_dir: item.is_dir,
         };
@@ -421,6 +423,28 @@ fn row(label: &str, total: u64, mut times: Vec<Duration>) {
     times.sort();
     let at = |percent: usize| times[(times.len() * percent).div_ceil(100).max(1) - 1].as_secs_f64() * 1e3;
     println!("| {label} | {total} | {:.2} | {:.2} | {:.2} | {:.2} |", at(50), at(95), at(99), at(100));
+}
+
+/// How much each drive holds, to compare with what Windows says is in use.
+pub fn space(pipe: &Pipe) -> Outcome {
+    let start = Instant::now();
+    match pipe.connect()?.ask(&Request::Space { place: Vec::new(), limit: MOST_RESULTS })? {
+        Reply::Space(shares) => {
+            for drive in shares.iter().filter(|share| share.parent.is_none()) {
+                let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                let name = String::from_utf8_lossy(&drive.name);
+                println!(
+                    "{name} {:.2} GB on the drive, sizes {:.2} GB, {} files",
+                    gb(drive.used),
+                    gb(drive.size),
+                    drive.files
+                );
+            }
+            println!("after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            Ok(())
+        }
+        other => Err(format!("no answer about space: {}", matches!(other, Reply::Refused(_))).into()),
+    }
 }
 
 /// Stays connected without searching, as an app that is open. The host's own lines show what that costs.
