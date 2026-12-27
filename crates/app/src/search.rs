@@ -34,7 +34,11 @@ pub(crate) const RUN_BY: ggb_service::client::RunBy = if cfg!(feature = "own-ser
     ggb_service::client::RunBy::Administrator
 };
 
-const NOT_RUNNING: &str = "The search service isn't running, so only the open folder can be searched.";
+const NOT_RUNNING: &str = if cfg!(windows) {
+    "The search service isn't running, so only the open folder can be searched."
+} else {
+    "The search service isn't running, so only the open folder can be searched. This starts it: sudo systemctl enable --now ggbrowser"
+};
 
 /// How often to look for changes, at most.
 const REFRESH: Duration = Duration::from_millis(500);

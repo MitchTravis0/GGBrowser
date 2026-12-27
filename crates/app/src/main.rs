@@ -91,6 +91,8 @@ fn main() -> ExitCode {
             .with_inner_size([1280.0, 780.0])
             .with_min_inner_size([420.0, 240.0])
             .with_icon(icon())
+            // Linux finds our name and icon by the file with this name.
+            .with_app_id("io.github.MitchTravis0.GGBrowser")
             // Ours also says where the files are, and never lets the other program delete them.
             .with_drag_and_drop(cfg!(not(windows))),
         clipboard_shortcuts: cfg!(not(windows)),

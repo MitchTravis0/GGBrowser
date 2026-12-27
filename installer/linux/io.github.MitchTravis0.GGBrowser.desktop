@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GGBrowser
+GenericName=File Browser
+Comment=Find and browse files
+Exec=ggbrowser
+Icon=io.github.MitchTravis0.GGBrowser
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;search;find;
+StartupWMClass=io.github.MitchTravis0.GGBrowser

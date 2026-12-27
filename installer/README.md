@@ -4,7 +4,7 @@
 2. Describe what changed in `release-notes.md`. Commit, then push a tag such as `v0.1.0`.
 3. GitHub builds the setup file and makes a **draft** release with its checksum. Install it, look at it, then publish the draft.
 
-The draft has two files: `GGBrowser-Setup.exe`, and `update.txt`, by which installed versions recognise it. Pushing the tag again replaces a draft, but nothing public.
+The draft has `GGBrowser-Setup.exe`, and `update.txt`, by which installed versions recognise it. The Linux package follows about ten minutes later, so wait for it before publishing. Pushing the tag again replaces a draft, but nothing public.
 
 ## The key for updates
 

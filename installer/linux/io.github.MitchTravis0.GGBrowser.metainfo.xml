@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.MitchTravis0.GGBrowser</id>
+  <name>GGBrowser</name>
+  <summary>Find files as you type</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.mitchtravis0">
+    <name>GGBrowser contributors</name>
+  </developer>
+  <description>
+    <p>A file browser where search is instant and is the main way to get around.</p>
+    <p>A small service lists the names, sizes and dates of the files on your drives. It never reads what is in them, and each person only finds names in folders that they are allowed to look into.</p>
+  </description>
+  <launchable type="desktop-id">io.github.MitchTravis0.GGBrowser.desktop</launchable>
+  <url type="homepage">https://github.com/MitchTravis0/GGBrowser</url>
+  <url type="bugtracker">https://github.com/MitchTravis0/GGBrowser/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

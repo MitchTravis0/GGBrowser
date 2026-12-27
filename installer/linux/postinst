@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+case "$1" in
+configure | abort-upgrade | abort-deconfigure | abort-remove)
+    # On at first. If an administrator turned it off, it stays off.
+    deb-systemd-helper unmask ggbrowser.service > /dev/null || true
+    if deb-systemd-helper --quiet was-enabled ggbrowser.service; then
+        deb-systemd-helper enable ggbrowser.service > /dev/null || true
+    else
+        deb-systemd-helper update-state ggbrowser.service > /dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload > /dev/null || true
+        # Without it, the window still searches the open folder. So this must not make the installation fail.
+        deb-systemd-invoke restart ggbrowser.service > /dev/null || true
+    fi
+    ;;
+esac

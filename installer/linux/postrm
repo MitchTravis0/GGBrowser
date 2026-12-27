@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    # The names of everybody's files. They are listed again if it is installed again.
+    rm -rf /var/cache/ggbrowser
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload > /dev/null || true
+    fi
+fi
+if [ "$1" = purge ] && [ -x /usr/bin/deb-systemd-helper ]; then
+    deb-systemd-helper purge ggbrowser.service > /dev/null || true
+    deb-systemd-helper unmask ggbrowser.service > /dev/null || true
+fi

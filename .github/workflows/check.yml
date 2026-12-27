@@ -47,3 +47,14 @@ jobs:
             done
           done < list.txt
         shell: bash
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: bash installer/linux/build.sh "$RUNNER_TEMP/package"
+      - run: sudo bash installer/linux/test-deb.sh "$RUNNER_TEMP"/package/*.deb
+      - run: bash installer/linux/test-systems.sh "$RUNNER_TEMP"/package/*.deb

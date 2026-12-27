@@ -1,11 +1,10 @@
 # Writes the licences of everything inside the two programs to one file. Fails if a text or licence is missing.
-param([Parameter(Mandatory)] [string] $Out)
+param([Parameter(Mandatory)] [string] $Out, [string] $Target = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
-$target = 'x86_64-pc-windows-msvc'
-$used = cargo tree --locked -p ggb-app -p ggb-service --target $target -e normal --prefix none --format '{p}' |
+$used = cargo tree --locked -p ggb-app -p ggb-service --target $Target -e normal --prefix none --format '{p}' |
     ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Where-Object { $_.Trim() -and $_ -notmatch '^ggb-' } | Sort-Object -Unique
 if ($LASTEXITCODE) { throw 'cargo tree failed' }
-$packages = (cargo metadata --locked --format-version 1 --filter-platform $target | ConvertFrom-Json).packages
+$packages = (cargo metadata --locked --format-version 1 --filter-platform $Target | ConvertFrom-Json).packages
 if ($LASTEXITCODE) { throw 'cargo metadata failed' }
 
 # Licences that allow what we do. A new one needs a look first.

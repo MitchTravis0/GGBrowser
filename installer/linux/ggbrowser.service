@@ -1,0 +1,36 @@
+[Unit]
+Description=File search for GGBrowser
+Documentation=https://github.com/MitchTravis0/GGBrowser
+
+[Service]
+ExecStart=/usr/lib/ggbrowser/ggb-service run --data /var/cache/ggbrowser
+Restart=on-failure
+RestartSec=10
+# Reading a drive must not slow down anything else.
+Nice=10
+IOSchedulingPriority=7
+# The lists of files, which only root may read, and the socket, which everyone may use.
+CacheDirectory=ggbrowser
+CacheDirectoryMode=0700
+RuntimeDirectory=ggbrowser
+RuntimeDirectoryMode=0755
+
+# It needs to watch whole drives and read the names in every folder, and nothing else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_FOWNER
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount fanotify_init fanotify_mark name_to_handle_at open_by_handle_at
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @reboot @swap
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# Don't add options that give it other folders than everyone sees, such as ProtectHome or PrivateTmp. What is
+# mounted over a folder is left out of the search.
+
+[Install]
+WantedBy=multi-user.target
