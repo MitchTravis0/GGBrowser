@@ -42,7 +42,7 @@ For Windows and Linux. Free and open source.
 
 ![Two folders side by side](docs/split.png)
 
-**Handles archives.** ZIP, 7z and tar files open like folders. Take out only what you need, extract everything, or make your own ZIP, 7z and tar.zst, with a password for ZIP and 7z if you like.
+**Handles archives.** ZIP, 7z and tar files open like folders. Take out only what you need, extract everything, or make your own ZIP, 7z and tar.zst, with a password for ZIP and 7z if you like. On our PC, it made ZIPs [twice as fast as Windows' own `tar`, and 7z files nearly four times as fast](#how-fast-is-it). Damaged files in a ZIP or 7z are named, a half-finished archive never gets its real name, and a harmful one can't put files outside the folder you chose.
 
 **Works without the mouse.** Ctrl+K lists every action with its key, so there is nothing to memorise. New here? The **?** button opens a short tour and a list of all keys.
 
@@ -73,6 +73,16 @@ It comes in dark and light. The pictures show the real app with made-up files.
 | A new file shows up in search | after about 0.5 s |
 | Memory of the search service | about 130 MB for a million files |
 
+**Making archives on Windows,** from 12,072 source code files (about 190 MB):
+
+| | GGBrowser | Windows' own `tar` | Size, ours and `tar` |
+|---|---|---|---|
+| ZIP | 1.6 s | 3.6 s | 37 and 37 MB |
+| 7z | 6.3 s | 23.9 s | 15 and 14 MB |
+| tar.zst | 1.3 s | 1.2 s | 23 and 23 MB |
+
+It uses all processor cores for this, and waits until the archive is safely on the drive. Extracting is not faster: 645 files took 0.8 to 1.0 s, and 0.6 to 1.0 s with `tar`, which doesn't wait for the drive (one run each).
+
 <details>
 <summary><b>The search engine alone, by kind of search</b></summary>
 
@@ -98,7 +108,7 @@ cargo run --release -p ggb-bench -- bench --index million.ggb
 
 </details>
 
-<sub>Measured in December 2026 on a Ryzen 7 7800X3D with a 144 Hz screen. That is a fast PC, so expect more on older ones. The Omarchy row is from another PC, and the two below it are from Ubuntu inside Windows. Some of the drives had been read before, so the very first listing can take longer.</sub>
+<sub>Measured in December 2026 on a Ryzen 7 7800X3D with a 144 Hz screen. That is a fast PC, so expect more on older ones. The Omarchy row is from another PC, and the two below it are from Ubuntu inside Windows. The times for archives are the middle of five runs. Some of the drives had been read before, so the very first listing can take longer.</sub>
 
 ## Install
 
