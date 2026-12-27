@@ -1,0 +1,30 @@
+post_install() {
+    # Without it, only the open folder can be searched.
+    if [ -d /run/systemd/system ]; then
+        systemctl enable --now ggbrowser.service
+    else
+        systemctl enable ggbrowser.service
+    fi
+    echo 'The search service is on. To turn it off: sudo systemctl disable --now ggbrowser'
+}
+
+post_upgrade() {
+    # Not if it was turned off.
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl try-restart ggbrowser.service || true
+    fi
+}
+
+pre_remove() {
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now ggbrowser.service || true
+    else
+        systemctl disable ggbrowser.service || true
+    fi
+}
+
+post_remove() {
+    # The names of everybody's files. They are listed again if it is installed again.
+    rm -rf /var/cache/ggbrowser
+}

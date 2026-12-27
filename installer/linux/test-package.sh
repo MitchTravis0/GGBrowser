@@ -1,7 +1,10 @@
 #!/bin/bash
 # Installs a package, tries it, and removes it again. As root, and only on a system that may be changed.
 #
-# installer/linux/test-deb.sh PACKAGE
+# installer/linux/test-package.sh PACKAGE
+#
+# GGB_INSTALL and GGB_REMOVE are the commands for that, for apt and dpkg by default. GGB_PLACE is a folder on a
+# drive that can be searched.
 set -euxo pipefail
 service=/usr/lib/ggbrowser/ggb-service
 install() { ${GGB_INSTALL:-apt-get install -y --reinstall} "$1" > /dev/null; }
@@ -61,7 +64,7 @@ not systemctl is-enabled ggbrowser
 systemctl enable --now ggbrowser
 ready
 
-dpkg --purge ggbrowser
+${GGB_REMOVE:-dpkg --purge ggbrowser}
 rm -r "$place/ggb-test"
 not systemctl is-active ggbrowser
 not pgrep -x ggb-service

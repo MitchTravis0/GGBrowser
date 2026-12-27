@@ -8,7 +8,6 @@
 set -euo pipefail
 programs=$(realpath "$1") licences=$(realpath "$2") out=$(realpath "$3")
 cd "$(dirname "$0")/../.."
-id=io.github.MitchTravis0.GGBrowser
 version=${GGB_VERSION:-$(grep -m1 -oP '^version = "\K[^"]+' Cargo.toml)}
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2> /dev/null || date +%s)}
 
@@ -22,14 +21,8 @@ fi
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 put() { install -D -m "$1" "$2" "$root/$3"; }
-put 755 "$programs/ggb-app" usr/bin/ggbrowser
-put 755 "$programs/ggb-service" usr/lib/ggbrowser/ggb-service
+bash installer/linux/install-files.sh "$programs" "$root"
 strip --strip-unneeded "$root/usr/bin/ggbrowser" "$root/usr/lib/ggbrowser/ggb-service"
-put 644 installer/linux/ggbrowser.service usr/lib/systemd/system/ggbrowser.service
-put 644 installer/linux/$id.desktop usr/share/applications/$id.desktop
-put 644 installer/linux/$id.metainfo.xml usr/share/metainfo/$id.metainfo.xml
-put 644 assets/logo.svg usr/share/icons/hicolor/scalable/apps/$id.svg
-put 644 assets/icon.png usr/share/icons/hicolor/256x256/apps/$id.png
 put 644 LICENSE usr/share/doc/ggbrowser/copyright
 put 644 "$licences" usr/share/doc/ggbrowser/THIRD-PARTY.txt
 gzip -9n "$root/usr/share/doc/ggbrowser/THIRD-PARTY.txt"

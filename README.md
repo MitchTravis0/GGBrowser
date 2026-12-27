@@ -35,6 +35,16 @@ sudo apt install ./ggbrowser_*_amd64.deb
 
 This also starts the search service. `sudo systemctl disable --now ggbrowser` turns it off, also for later versions. `sudo apt remove ggbrowser` removes everything except your settings. It doesn't look for updates by itself yet.
 
+On Arch Linux and systems based on it, such as Omarchy, build the newest state as a package. This needs `git` and `base-devel`, and takes a few minutes:
+
+```sh
+git clone https://github.com/MitchTravis0/GGBrowser
+cd GGBrowser/installer/linux/arch
+makepkg -si
+```
+
+`sudo pacman -R ggbrowser-git` removes it.
+
 ## Updates
 
 The first start asks once whether to turn on automatic updates. Then GGBrowser asks GitHub once a day for the newest version, and tells you if there is one. Installing it takes one click and the permission that Windows asks for. If you say no, it never goes online by itself, and **Check for updates** in Ctrl+K looks when you want. You can change your mind there too.
