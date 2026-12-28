@@ -1,15 +1,16 @@
 //! One connected program and what its user may see. The only place that searches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ggb_core::{Order, Query, Visible};
+use ggb_core::{Live, Order, Query, Visible};
 use ggb_platform::Contents;
 
 use crate::access::User;
 use crate::drive::{Drive, Rules};
+use crate::pages::Page;
 use crate::protocol::{DriveState, FULL_REPLY, Item, MOST_RESULTS, MOST_SHARES, Reply, Results, Share};
 use crate::rules::Key;
 
@@ -174,6 +175,73 @@ impl Session {
             }
         }
         Reply::Space(reply)
+    }
+
+    /// Files of which another has the same size, on this or another drive. Only counts what the user may see.
+    pub fn twins(&self, drives: &[Drive], place: &[u8], smallest: u64, largest: u64) -> Reply {
+        *self.last_search.lock().expect("setting a time can't fail") = Instant::now();
+        let reachable = || drives.iter().enumerate().filter(|(_, drive)| drive.is_reachable(&self.user));
+        // The one that the folder is on, and on Linux also those that are inside the folder.
+        let innermost = reachable()
+            .filter(|(_, drive)| is_at_or_in(place, drive.name.as_bytes()))
+            .max_by_key(|(_, drive)| drive.name.len())
+            .map(|(at, _)| at);
+        let mut missing_drives = 0;
+        let mut chosen = Vec::new();
+        for (at, drive) in reachable() {
+            let top = drive.name.as_bytes();
+            let folder = match innermost {
+                _ if place.is_empty() => top,
+                Some(innermost) if innermost == at => place,
+                _ if is_at_or_in(top, place) => top,
+                _ => continue,
+            };
+            match drive.contents() {
+                Some(contents) => chosen.push((at, folder, contents)),
+                None => missing_drives += 1,
+            }
+        }
+        let _turn = ADDING_UP.lock().unwrap_or_else(|error| error.into_inner());
+        // Calls this with all files in question.
+        let each = |on_file: &mut dyn FnMut(&Live, u64, u32)| {
+            for (at, folder, contents) in &chosen {
+                let drive = &drives[*at];
+                let mut view = self.view(*at);
+                let contents = contents.read().expect("an update stopped halfway");
+                let rules = drive.rules.read().expect("adding rules can't fail");
+                let visible = view.update(&self.user, &contents, &rules);
+                let live = contents.live();
+                let Some(folder) = live.index().folder_at(folder, SEPARATOR) else { continue };
+                for (size, id) in live.index().sizes_below(folder, Some(visible), smallest) {
+                    if size <= largest {
+                        on_file(live, size, id);
+                    }
+                }
+            }
+        };
+        let mut sizes = Vec::new();
+        let mut counted = HashSet::new();
+        each(&mut |live, size, id| {
+            let file = live.file(id);
+            // Names of the same file are no copies.
+            if !live.has_more_names(file) || counted.insert((std::ptr::from_ref(live).addr(), file)) {
+                sizes.push(size);
+            }
+        });
+        sizes.sort_unstable();
+        let same: Vec<_> = sizes.chunk_by(|a, b| a == b).filter(|some| some.len() > 1).map(|some| some[0]).collect();
+        drop(sizes);
+
+        // A drive can change between the two rounds, but the app looks at each file anyway.
+        let mut page = Page::new(FULL_REPLY);
+        each(&mut |live, size, id| {
+            if page.wants(size) && same.binary_search(&size).is_ok() {
+                let index = live.index();
+                let path = index.path(id, SEPARATOR);
+                page.add(Item { path, size, modified: index.modified(id), is_dir: false });
+            }
+        });
+        Reply::Twins(page.finish(missing_drives))
     }
 
     pub fn status(&self, drives: &[Drive]) -> Reply {

@@ -54,7 +54,7 @@ fn search(service: &str, run_by: RunBy, text: String) -> Result<(), Box<dyn Erro
             Ok(())
         }
         Reply::Refused(why) => Err(why.into()),
-        Reply::Status(_) | Reply::Space(_) => Err("the service gave a strange answer".into()),
+        Reply::Status(_) | Reply::Space(_) | Reply::Twins(_) => Err("the service gave a strange answer".into()),
     }
 }
 

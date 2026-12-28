@@ -1,7 +1,7 @@
 //! Runs the service on real files with random permissions, and has several limited users ask it. Each
 //! must get exactly what Windows lets them find by browsing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -86,6 +86,25 @@ fn check_space(client: &mut Client, root: &[u8], results: &Results) -> Outcome {
         None if paths[0] != root => Err("another folder answered".into()),
         None => Ok(()),
     }
+}
+
+/// Files of equal size must be exactly those that a search finds.
+fn check_twins(client: &mut Client, root: &[u8], results: &Results) -> Outcome {
+    let Reply::Twins(twins) = client.ask(&Request::Twins { place: root.to_vec(), smallest: 0, largest: u64::MAX })?
+    else {
+        return Err("no answer about files of equal size".into());
+    };
+    let mut sizes = BTreeMap::<u64, BTreeSet<&[u8]>>::new();
+    for item in results.items.iter().filter(|item| !item.is_dir && item.size > 0) {
+        sizes.entry(item.size).or_default().insert(&item.path);
+    }
+    // This test makes no hard links, so each name is a file.
+    let expected: BTreeSet<_> = sizes.into_values().filter(|paths| paths.len() > 1).flatten().collect();
+    let got: BTreeSet<_> = twins.items.iter().map(|item| &item.path[..]).collect();
+    if got != expected || twins.items.len() != got.len() {
+        return Err(format!("{} files of equal size instead of {}", twins.items.len(), expected.len()).into());
+    }
+    Ok(())
 }
 
 impl Test {
@@ -215,6 +234,7 @@ impl Test {
                 return Err(format!("{name} got another count without results").into());
             }
             check_space(client, &index_path(&self.root), &results).map_err(|why| format!("{name}: {why}"))?;
+            check_twins(client, &index_path(&self.root), &results).map_err(|why| format!("{name}: {why}"))?;
             // This account, the first, sees everything.
             self.shown += if connected == 1 { 0 } else { actual.len() };
             self.hidden += all.len() - actual.len();

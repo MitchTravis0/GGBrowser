@@ -98,6 +98,7 @@ impl Shared {
                 Request::Search { text, limit, order } => session.search(&self.drives, &text, limit, order),
                 Request::Status => session.status(&self.drives),
                 Request::Space { place, limit } => session.space(&self.drives, &place, limit),
+                Request::Twins { place, smallest, largest } => session.twins(&self.drives, &place, smallest, largest),
             };
             reply.send(&mut pipe)?;
         }

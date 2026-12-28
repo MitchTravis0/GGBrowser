@@ -212,7 +212,7 @@ pub fn drives_of(pipe: &str) -> io::Result<Vec<Progress>> {
             })
             .collect()),
         Reply::Refused(why) => Err(io::Error::other(why)),
-        Reply::Results(_) | Reply::Space(_) => Err(io::ErrorKind::InvalidData.into()),
+        Reply::Results(_) | Reply::Space(_) | Reply::Twins(_) => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 

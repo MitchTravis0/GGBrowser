@@ -18,6 +18,7 @@ use crate::rename::name_of;
 use crate::text;
 use crate::theme;
 use crate::trash::{self, Chosen};
+use crate::twins::guard::{Anything, Guard, Watch};
 
 /// So that a click or key that was meant for the list can't mean "yes".
 pub(crate) const PAUSE: Duration = Duration::from_millis(600);
@@ -51,6 +52,8 @@ pub struct Question {
     pub(crate) before: Option<Report>,
     /// If this is to undo copying: the copies, and the folders around them.
     pub(crate) copies: Option<Vec<Made>>,
+    /// If these are duplicates: makes sure that one of each stays.
+    pub(crate) guard: Option<Guard>,
     /// How many of the copies have no original any more.
     last: u64,
     /// How many of the copies replaced something that is gone for good.
@@ -90,7 +93,7 @@ pub(crate) fn scan(chosen: &[Chosen], is_refused: bool, progress: &Progress) -> 
     if task.items.is_empty() {
         return Err(Report { problems: task.problems, ..Report::default() });
     }
-    Ok(Question { task, is_refused, before: None, copies: None, last: 0, replaced: 0, since: None })
+    Ok(Question { task, is_refused, before: None, copies: None, guard: None, last: 0, replaced: 0, since: None })
 }
 
 fn add_chosen(task: &mut Task, one: &Chosen) -> Result<(), Problem> {
@@ -153,6 +156,11 @@ fn is_mounted(who: &Identity, folder: &Identity) -> bool {
 
 /// Deletes it for good. Also returns what can be tried again.
 pub(crate) fn run(question: Question, progress: &Progress, show: &dyn Fn()) -> (Report, Vec<PathBuf>) {
+    let mut guard = question.guard;
+    let watch: &mut dyn Watch = match &mut guard {
+        Some(guard) => guard,
+        None => &mut Anything,
+    };
     let Task { items, problems, .. } = question.task;
     let mut report = Report { problems, ..Report::default() };
     progress.total.store(items.len(), Ordering::Relaxed);
@@ -173,7 +181,8 @@ pub(crate) fn run(question: Question, progress: &Progress, show: &dyn Fn()) -> (
             again.extend(items[..=at].iter().map(|item| item.path.clone()));
             break;
         }
-        let result = if keeps[at] { None } else { Some(remove(item)) };
+        let result =
+            if keeps[at] { None } else { Some(watch.before(&item.path, progress).and_then(|()| remove(item))) };
         match result {
             Some(Ok(())) => {
                 is_gone[at] = true;
@@ -304,6 +313,15 @@ impl Question {
             None => format!("Delete {what} permanently?"),
         }];
         let many = self.tops().count();
+        if let Some(guard) = &self.guard {
+            lines.push(match guard.groups_of(self.tops().map(|one| one.path.as_path())) {
+                1 => "One copy of it stays. Both are read again before.".into(),
+                groups => format!(
+                    "These are copies of {} different files. One copy of each stays, and is read again before.",
+                    text::count(groups as u64)
+                ),
+            });
+        }
         if self.is_refused {
             lines.push(format!("{} can't go to the {TRASH}.", if many == 1 { "It" } else { "These" }));
         }

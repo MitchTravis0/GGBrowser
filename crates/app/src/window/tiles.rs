@@ -83,8 +83,13 @@ impl Window {
         let small = |ui: &mut Ui, text: String| {
             ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(colors.muted)).wrap());
         };
+        let drives = self.drives.list();
+        let look = RowLook { columns: Columns::new(ui.max_rect(), false), now: now(), drives: &drives };
         let shown = self.shown().zip(self.selection.one()).filter(|(answer, row)| *row < answer.found.len());
-        let Some((answer, row)) = shown else {
+        let shown = shown
+            .map(|(answer, row)| (About::new(answer, row, &look), answer.found.path(row), answer.inside.is_some()));
+        let shown = shown.or_else(|| self.selected_twin().map(|(about, path)| (about, path, false)));
+        let Some((about, path, is_inside)) = shown else {
             ui.add_space(20.0);
             if self.selection.len() > 1 {
                 title(ui, &format!("{} selected", text::count(self.selection.len() as u64)));
@@ -94,15 +99,11 @@ impl Window {
             }
             return;
         };
-        let drives = self.drives.list();
-        let look = RowLook { columns: Columns::new(ui.max_rect(), false), now: now(), drives: &drives };
-        let about = About::new(answer, row, &look);
-        let path = answer.found.path(row);
         let mut action = None;
         ScrollArea::vertical().id_salt("panel").auto_shrink(false).show(ui, |ui| {
             let (space, _) = ui.allocate_exact_size(vec2(ui.available_width(), 210.0), Sense::hover());
             ui.painter().rect_filled(space, 10.0, colors.side);
-            let content = (!about.is_dir && answer.inside.is_none() && pictures::has_content(&about.name)).then(|| {
+            let content = (!about.is_dir && !is_inside && pictures::has_content(&about.name)).then(|| {
                 let (size, modified) = about.version;
                 self.pictures.borrow_mut().get(Wish { path: path.clone(), size, modified, side: LARGE })
             });

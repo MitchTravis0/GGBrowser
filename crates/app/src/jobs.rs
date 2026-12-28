@@ -25,6 +25,7 @@ use crate::rename::{Naming, name_of};
 use crate::renames::{self, Wish};
 use crate::text;
 use crate::trash::{self, Chosen, Trashed};
+use crate::twins::guard::{Anything, Guard, Watch};
 use crate::unfinished::List;
 
 /// Something that can be undone.
@@ -255,7 +256,7 @@ impl Actions {
         }
         let lists = self.lists.clone();
         self.start(ctx, format!("Moving to the {TRASH}"), move |progress, show| {
-            let (mut report, done, _, refused) = trash_all(&chosen, lists, progress, show);
+            let (mut report, done, _, refused) = trash_all(&chosen, lists, &mut Anything, progress, show);
             let undo = (!done.is_empty()).then_some(Done::Trashed(done));
             let outcome = match destroy::scan(&refused, true, progress) {
                 Ok(mut question) => {
@@ -266,6 +267,46 @@ impl Actions {
                     report.problems.extend(more.problems);
                     report.left += more.left;
                     Outcome::Trashed(report)
+                }
+            };
+            (outcome, undo)
+        });
+    }
+
+    /// Deletes some copies of files, and makes sure that one of each stays. For good only after a question.
+    pub fn delete_twins(&mut self, mut guard: Guard, chosen: Vec<Chosen>, for_good: bool, ctx: &egui::Context) {
+        if self.busy() || chosen.is_empty() {
+            return;
+        }
+        let lists = self.lists.clone();
+        let what = if for_good { "Counting what would be deleted".into() } else { format!("Moving to the {TRASH}") };
+        self.start(ctx, what, move |progress, show| {
+            let turn = match &lists {
+                Some(folder) => guard.take_turn(folder),
+                None => Err(std::io::Error::other("the folder for this app's own files is missing")),
+            };
+            if let Err(error) = turn {
+                let problems = vec![format!("Nothing was deleted: {error}.")];
+                return (Outcome::Trashed(Report { problems, ..Report::default() }), None);
+            }
+            let (mut report, done, refused) = if for_good {
+                (Report::default(), Vec::new(), chosen)
+            } else {
+                let (report, done, _, refused) = trash_all(&chosen, lists, &mut guard, progress, show);
+                (report, done, refused)
+            };
+            let undo = (!done.is_empty()).then_some(Done::Trashed(done));
+            let outcome = match destroy::scan(&refused, !for_good, progress) {
+                Ok(mut question) => {
+                    question.before = (!for_good).then_some(report);
+                    guard.read_again();
+                    question.guard = Some(guard);
+                    Outcome::AsksToDelete(question)
+                }
+                Err(more) => {
+                    report.problems.extend(more.problems);
+                    report.left += more.left;
+                    if for_good { Outcome::Deleted(report) } else { Outcome::Trashed(report) }
                 }
             };
             (outcome, undo)
@@ -480,6 +521,7 @@ impl Actions {
 fn trash_all(
     chosen: &[Chosen],
     lists: Option<PathBuf>,
+    watch: &mut dyn Watch,
     progress: &Progress,
     show: &dyn Fn(),
 ) -> (Report, Vec<Trashed>, Vec<PathBuf>, Vec<Chosen>) {
@@ -524,7 +566,23 @@ fn trash_all(
             again.extend(plans[at..].iter().map(|plan| plan.path.clone()));
             break;
         }
-        match trash::trash(plan) {
+        let result = watch.before(&plan.path, progress).and_then(|()| trash::trash(plan)).and_then(|one| {
+            let Err(why) = watch.after() else { return Ok(one) };
+            match trash::restore(&one) {
+                Ok(_) => Err(why),
+                // It is still in the trash, so it can be undone like the others.
+                Err(problem) => {
+                    report.problems.push(format!(
+                        "“{}” should have come back, because {why}. It is in the {TRASH}. {}",
+                        name_of(&one.from),
+                        explain(&one.from, problem),
+                        why = why.reason(),
+                    ));
+                    Ok(one)
+                }
+            }
+        });
+        match result {
             Ok(one) => {
                 report.done.push(one.from.clone());
                 done.push(one);
@@ -719,7 +777,7 @@ fn ended(made: Vec<Made>, mut moved: Vec<Moved>, mut report: Report) -> (Report,
 /// Takes back copies. What the trash doesn't take is asked about, and stays until the answer.
 fn undo_copy(made: Vec<Made>, lists: Option<PathBuf>, progress: &Progress, show: &dyn Fn()) -> Message {
     let (chosen, mut problems) = copy::to_undo(&made);
-    let (mut report, _, again, refused) = trash_all(&chosen, lists, progress, show);
+    let (mut report, _, again, refused) = trash_all(&chosen, lists, &mut Anything, progress, show);
     problems.append(&mut report.problems);
     report.problems = problems;
     // Also the folders around them, to remove them then.

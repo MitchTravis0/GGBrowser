@@ -22,6 +22,7 @@ pub const MOST_SHARES: u32 = 10_000;
 const SEARCH: u8 = 1;
 const STATUS: u8 = 2;
 const SPACE: u8 = 3;
+const TWINS: u8 = 4;
 const REFUSED: u8 = 0;
 
 /// Stands for the folder of something that isn't in one.
@@ -42,6 +43,14 @@ pub enum Request {
         place: Vec<u8>,
         limit: u32,
     },
+    /// Files in a folder and below, or on all drives if there is no path, of which another has the same size. The
+    /// largest first. Services before 0.4.0 don't know this and hang up.
+    Twins {
+        place: Vec<u8>,
+        smallest: u64,
+        /// Leaves out larger ones, which an earlier answer had.
+        largest: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +61,7 @@ pub enum Reply {
     Status(Vec<Drive>),
     /// Each comes after the folder it is in. Empty if there is no such folder that this user may see.
     Space(Vec<Share>),
+    Twins(Twins),
 }
 
 /// A file or folder, with everything in it that this user may see.
@@ -78,6 +88,19 @@ pub struct Results {
     pub missing_drives: u8,
     /// In the order that was asked for.
     pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Twins {
+    /// Files of the same size are next to each other, and all in the same answer. Names of one file (hard links) are
+    /// all there.
+    pub items: Vec<Item>,
+    /// The `largest` for the next question, or 0 if this was all.
+    pub next: u64,
+    /// Files that had no place in any answer, because too many have the same size.
+    pub left_out: u64,
+    /// Drives left out because they are not ready.
+    pub missing_drives: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +153,14 @@ fn receive(input: &mut impl Read, longest: usize) -> io::Result<Vec<u8>> {
     if body.len() < length { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(body) }
 }
 
+fn add_item(message: &mut Vec<u8>, item: &Item) {
+    message.push(item.is_dir.into());
+    message.extend(item.size.to_le_bytes());
+    message.extend(item.modified.to_le_bytes());
+    message.extend((item.path.len() as u32).to_le_bytes());
+    message.extend(&item.path);
+}
+
 /// Reads values off the front of a message.
 struct Parts<'a>(&'a [u8]);
 
@@ -154,6 +185,14 @@ impl<'a> Parts<'a> {
 
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn item(&mut self) -> io::Result<Item> {
+        let is_dir = self.u8()? != 0;
+        let size = self.u64()?;
+        let modified = self.u64()? as i64;
+        let length = self.u32()? as usize;
+        Ok(Item { path: self.bytes(length)?.to_vec(), size, modified, is_dir })
     }
 
     fn rest_as_text(&mut self) -> io::Result<String> {
@@ -183,6 +222,12 @@ impl Request {
                 message.extend(limit.to_le_bytes());
                 message.extend(place);
             }
+            Self::Twins { place, smallest, largest } => {
+                message.push(TWINS);
+                message.extend(smallest.to_le_bytes());
+                message.extend(largest.to_le_bytes());
+                message.extend(place);
+            }
         }
         send(out, message)
     }
@@ -200,6 +245,11 @@ impl Request {
             }
             STATUS => Self::Status,
             SPACE => Self::Space { limit: parts.u32()?, place: std::mem::take(&mut parts.0).to_vec() },
+            TWINS => Self::Twins {
+                smallest: parts.u64()?,
+                largest: parts.u64()?,
+                place: std::mem::take(&mut parts.0).to_vec(),
+            },
             _ => return Err(damaged()),
         };
         parts.end()?;
@@ -220,13 +270,7 @@ impl Reply {
                 message.extend(results.total.to_le_bytes());
                 message.push(results.missing_drives);
                 message.extend((results.items.len() as u32).to_le_bytes());
-                for item in &results.items {
-                    message.push(item.is_dir.into());
-                    message.extend(item.size.to_le_bytes());
-                    message.extend(item.modified.to_le_bytes());
-                    message.extend((item.path.len() as u32).to_le_bytes());
-                    message.extend(&item.path);
-                }
+                results.items.iter().for_each(|item| add_item(&mut message, item));
             }
             Self::Status(drives) => {
                 message.push(STATUS);
@@ -247,6 +291,13 @@ impl Reply {
                     message.extend(&share.name);
                 }
             }
+            Self::Twins(twins) => {
+                message.push(TWINS);
+                message.extend(twins.next.to_le_bytes());
+                message.extend(twins.left_out.to_le_bytes());
+                message.push(twins.missing_drives);
+                twins.items.iter().for_each(|item| add_item(&mut message, item));
+            }
         }
         send(out, message)
     }
@@ -259,11 +310,7 @@ impl Reply {
             SEARCH => {
                 let mut results = Results { total: parts.u64()?, missing_drives: parts.u8()?, items: Vec::new() };
                 for _ in 0..parts.u32()? {
-                    let is_dir = parts.u8()? != 0;
-                    let size = parts.u64()?;
-                    let modified = parts.u64()? as i64;
-                    let length = parts.u32()? as usize;
-                    results.items.push(Item { path: parts.bytes(length)?.to_vec(), size, modified, is_dir });
+                    results.items.push(parts.item()?);
                 }
                 Self::Results(results)
             }
@@ -297,6 +344,18 @@ impl Reply {
                 }
                 Self::Space(shares)
             }
+            TWINS => {
+                let mut twins = Twins {
+                    next: parts.u64()?,
+                    left_out: parts.u64()?,
+                    missing_drives: parts.u8()?,
+                    items: Vec::new(),
+                };
+                while !parts.0.is_empty() {
+                    twins.items.push(parts.item()?);
+                }
+                Self::Twins(twins)
+            }
             _ => return Err(damaged()),
         };
         parts.end()?;
@@ -313,7 +372,11 @@ mod tests {
         Order::ALL
             .into_iter()
             .map(search)
-            .chain([Request::Status, Request::Space { place: b"C:\\a".to_vec(), limit: 9 }])
+            .chain([
+                Request::Status,
+                Request::Space { place: b"C:\\a".to_vec(), limit: 9 },
+                Request::Twins { place: b"C:\\a".to_vec(), smallest: 1 << 20, largest: u64::MAX },
+            ])
             .collect()
     }
 
@@ -333,6 +396,12 @@ mod tests {
             Reply::Results(Results { total: 9, missing_drives: 1, items: vec![item(b"C:\\a"), item(b"\xED\xA0\x80")] }),
             Reply::Status(vec![Drive { name: "C:".into(), state: DriveState::Failed }]),
             Reply::Space(vec![share(None, true), share(Some(0), true), share(Some(1), false)]),
+            Reply::Twins(Twins {
+                items: vec![item(b"C:\\a"), item(b"C:\\b")],
+                next: 7,
+                left_out: 3,
+                missing_drives: 1,
+            }),
         ]
     }
 

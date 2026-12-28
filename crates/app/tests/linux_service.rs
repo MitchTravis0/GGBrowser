@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ggb_app::folder::Browser;
 use ggb_app::search::{Answer, Searcher, Source, Wanted};
+use ggb_app::twins::{Finder, Wish};
 use ggb_service::{Service, Settings};
 
 fn wait(searcher: &Searcher, what: &str, fits: impl Fn(&Answer) -> bool) -> Answer {
@@ -21,6 +22,40 @@ fn wait(searcher: &Searcher, what: &str, fits: impl Fn(&Answer) -> bool) -> Answ
         }
         assert!(start.elapsed() < Duration::from_secs(15), "{what}: never, notice {:?}", searcher.notice());
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// All groups, as the names of the files in them. The service makes the list, and the app compares.
+fn twins(source: Source, place: Option<PathBuf>, ready: usize) -> Vec<Vec<String>> {
+    let start = Instant::now();
+    // Changes take a moment until they are in the index.
+    loop {
+        // The drive for this test is mounted below /var, where files belong to the system.
+        let wish = Wish { place: place.clone(), smallest: 1 << 20, with_system: true };
+        let finder = Finder::start(wish, source.clone(), Default::default(), || {});
+        while !finder.progress().is_finished {
+            assert!(start.elapsed() < Duration::from_secs(20), "duplicates: never");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let progress = finder.progress();
+        assert!(progress.problem.is_none(), "{:?}", progress.problem);
+        let name = |twin: &ggb_app::twins::Twin| twin.path.file_name().unwrap().to_str().unwrap().to_owned();
+        let groups: Vec<Vec<_>> = finder.take().iter().map(|group| group.files.iter().map(name).collect()).collect();
+        if groups.len() == ready {
+            println!("duplicates: after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            return groups;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{groups:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Three of the same size, of which two are the same.
+fn make_twins(folder: &Path) {
+    for (name, last) in [("twin a", 1), ("twin b", 1), ("twin c", 2)] {
+        let mut content = vec![7; 3 << 20];
+        *content.last_mut().unwrap() = last;
+        fs::write(folder.join(name), content).unwrap();
     }
 }
 
@@ -73,6 +108,16 @@ fn finds_real_files() {
     wait(&searcher, "all deleted", |answer| answer.total == 0);
     fs::create_dir(drive.join("inner")).unwrap();
     fs::write(drive.join("inner/apptest again"), "x").unwrap();
+
+    // Files with the same content, in a folder and on all drives.
+    make_twins(&drive.join("inner"));
+    let source = Source::Service(socket.clone());
+    assert_eq!(twins(source.clone(), Some(drive.join("inner")), 1), [["twin a", "twin b"]]);
+    assert_eq!(twins(source.clone(), None, 1), [["twin a", "twin b"]]);
+    for name in ["twin a", "twin b", "twin c"] {
+        fs::remove_file(drive.join("inner").join(name)).unwrap();
+    }
+    assert!(twins(source, None, 0).is_empty());
 
     // The list of a folder has the sizes of those in it, also through a link.
     fs::create_dir(drive.join("inner/sub")).unwrap();

@@ -12,6 +12,7 @@ mod query;
 mod search;
 mod space;
 mod store;
+mod twins;
 mod visible;
 
 pub use fold::fold_char;

@@ -709,7 +709,7 @@ mod service {
                 // The same text would be refused again.
                 return Ok(Pause { time: None, only_in_front: true });
             }
-            Reply::Status(_) | Reply::Space(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Reply::Status(_) | Reply::Space(_) | Reply::Twins(_) => return Err(io::ErrorKind::InvalidData.into()),
         };
         shared.missing(false);
         let ready = if results.missing_drives > 0 || results.total == 0 {
@@ -758,7 +758,7 @@ mod service {
         match client.ask(&Request::Status)? {
             Reply::Status(drives) => Ok(drives),
             Reply::Refused(why) => Err(io::Error::other(why)),
-            Reply::Results(_) | Reply::Space(_) => Err(io::ErrorKind::InvalidData.into()),
+            Reply::Results(_) | Reply::Space(_) | Reply::Twins(_) => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 

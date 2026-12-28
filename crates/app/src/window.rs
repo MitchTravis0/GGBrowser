@@ -59,6 +59,7 @@ mod shortcut;
 mod sides;
 mod space;
 mod tiles;
+mod twins;
 mod updates;
 mod welcome;
 
@@ -272,6 +273,10 @@ pub struct Window {
     /// Where the last copy or move went.
     target: Option<PathBuf>,
     pictures: std::cell::RefCell<Pictures>,
+    /// Files with the same content, once they were looked for.
+    twins: Option<twins::Twins>,
+    twin_options: twins::Options,
+    known_twins: crate::twins::Known,
     finder: Option<Finder>,
     setup: Option<Setup>,
     trial: Option<Arc<StandIn>>,
@@ -395,6 +400,9 @@ impl Window {
             is_quiet: false,
             target: None,
             pictures: Pictures::new(move || for_pictures.request_repaint()).into(),
+            twins: None,
+            twin_options: Default::default(),
+            known_twins: Default::default(),
             finder: None,
             setup: options.setup.map(Setup::new),
             trial: options.trial,
@@ -433,8 +441,13 @@ impl Window {
         wanted
     }
 
-    /// What the list shows.
+    /// What the list shows. Nothing while duplicates cover it, so that no key or button can mean what isn't visible.
     pub fn shown(&self) -> Option<&Answer> {
+        if self.has_twins_open() { None } else { self.covered() }
+    }
+
+    /// The same, also while it is covered.
+    fn covered(&self) -> Option<&Answer> {
         if self.asked.is_asked() { self.answer.as_ref() } else { self.folder.as_ref() }
     }
 
@@ -469,6 +482,7 @@ impl Window {
     }
 
     fn go(&mut self, spot: Spot) {
+        self.hide_twins();
         self.is_resorted = false;
         self.naming = None;
         if self.place != spot.wanted.place || self.folder.as_ref().is_none_or(|folder| folder.error.is_some()) {
@@ -524,6 +538,9 @@ impl Window {
         }
         if wanted == self.asked {
             return;
+        }
+        if !self.is_quiet {
+            self.hide_twins();
         }
         if !wanted.is_search() || !self.asked.is_search() {
             self.answer = None;
@@ -801,6 +818,19 @@ impl Window {
 
     /// Shows what came of an action.
     fn finish(&mut self, outcome: Outcome) {
+        match &outcome {
+            Outcome::Trashed(report) | Outcome::Deleted(report) | Outcome::Restored(report) => {
+                self.look_at_twins(&report.done);
+            }
+            Outcome::AsksToDelete(question) => {
+                if let Some(report) = &question.before {
+                    self.look_at_twins(&report.done);
+                }
+            }
+            _ => {}
+        }
+        let frees_later = self.has_twins_open()
+            && matches!(&outcome, Outcome::Trashed(report) if !report.done.is_empty() && report.problems.is_empty());
         match outcome {
             Outcome::Made(Ok(path)) => {
                 self.naming.take_if(|naming| naming.is_folder);
@@ -867,6 +897,9 @@ impl Window {
             }
             Outcome::Trashed(report) | Outcome::CopyUndone(report) => {
                 self.tell(report, "Moved", &format!("to the {TRASH}"));
+                if frees_later && let Some(hint) = &mut self.hint {
+                    *hint += &format!(" The space is free once the {TRASH} is emptied.");
+                }
                 // Shows it without waiting for the next look.
                 self.refresh();
             }
@@ -1244,6 +1277,7 @@ impl Window {
             }
         }
         self.follow_elsewhere(ways);
+        self.rename_twins(ways);
         sides::follow_spots(self.back.iter_mut().chain(&mut self.forward), ways);
         if let Some(place) = self.place.as_deref().and_then(|place| sides::follow_all(place, ways)) {
             // The open folder itself, or one above it.
@@ -1374,6 +1408,14 @@ impl Window {
         }
         if alt(ui, Key::ArrowUp) {
             self.go_up();
+        }
+        if self.has_twins_open() {
+            self.command_keys(ui);
+            // One of them may have closed it.
+            if self.finder.is_none() && in_box && self.has_twins_open() {
+                self.twins_keys(ui);
+            }
+            return;
         }
         for (key, by, _) in SORT_KEYS {
             let new = ui.input(|input| input.events.iter().any(|event| is_new_press(event, key)));
@@ -1862,6 +1904,9 @@ impl Window {
         if let Some(hint) = &self.hint {
             return hint.clone();
         }
+        if let Some(status) = self.twins_status() {
+            return status;
+        }
         if self.is_welcome()
             && let Some(stage) = self.setup_stage()
         {
@@ -2164,8 +2209,8 @@ impl Window {
     /// Selects the same thing as in the old list, or what was waited for.
     fn keep_selection(&mut self, old: Option<Answer>) {
         let before = std::mem::take(&mut self.selection);
-        let is_first = self.is_resorted && self.shown().is_some_and(|answer| answer.wanted == self.asked);
-        let Some(found) = self.shown().map(|answer| &answer.found) else { return };
+        let is_first = self.is_resorted && self.covered().is_some_and(|answer| answer.wanted == self.asked);
+        let Some(found) = self.covered().map(|answer| &answer.found) else { return };
         if !self.seek_all.is_empty() {
             let all = Selection::new((0..found.len()).filter(|row| self.seek_all.contains(&found.path(*row))), None);
             // The service can be a moment behind.
@@ -2416,6 +2461,7 @@ impl Window {
         self.take_call(ui.ctx());
         self.follow_updates(ui.ctx());
         self.follow_setup();
+        self.follow_twins();
         let colors = palette(ui);
         self.has_sidebar = ui.available_width() >= WITH_SIDEBAR;
         if self.has_sidebar {
@@ -2428,7 +2474,10 @@ impl Window {
             let margin = egui::Margin { left: 14, right: 14, top, bottom };
             egui::Frame::new().fill(colors.back).inner_margin(margin)
         };
-        if ui.ctx().content_rect().width() >= WITH_PREVIEW && self.settings.has_preview() && !self.is_welcome() {
+        if ui.ctx().content_rect().width() >= WITH_PREVIEW
+            && self.settings.has_preview()
+            && (self.has_twins_open() || !self.is_welcome())
+        {
             let frame = egui::Frame::new().fill(colors.back).inner_margin(egui::Margin::symmetric(14, 14));
             let panel =
                 egui::Panel::right("preview").resizable(false).show_separator_line(false).exact_size(tiles::PANEL);
@@ -2447,7 +2496,9 @@ impl Window {
                 ui.ctx().request_repaint_after(left);
             }
             let top = ui.cursor().top();
-            self.filters(ui);
+            if !self.has_twins_open() {
+                self.filters(ui);
+            }
             let bottom = ui.cursor().top();
             if bottom > top {
                 self.mark(guide::Mark::Filters, Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom));
@@ -2463,7 +2514,9 @@ impl Window {
         bottom.frame(around(4, 6)).show(ui, |ui| self.status_line(ui));
         egui::CentralPanel::default().frame(around(0, 0)).show(ui, |ui| {
             self.mark(guide::Mark::List, ui.max_rect());
-            if self.is_welcome() {
+            if self.has_twins_open() {
+                self.draw_twins(ui);
+            } else if self.is_welcome() {
                 self.welcome(ui);
             } else if !self.search_is_missing(ui) {
                 self.sides(ui);
@@ -3003,7 +3056,9 @@ impl eframe::App for Window {
         }
         self.show(ui);
         // Once there is something to see.
-        let done = self.shown().is_some_and(|answer| answer.wanted == self.asked) || self.searcher.notice().is_some();
+        let done = self.shown().is_some_and(|answer| answer.wanted == self.asked)
+            || self.has_twins_open() && self.has_all_twins()
+            || self.searcher.notice().is_some();
         if done && let Some(name) = self.first.pop() {
             self.run_by_name(&name, ui.ctx());
         } else if done && let Some(file) = self.picture.take() {

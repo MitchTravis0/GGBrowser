@@ -38,6 +38,8 @@ getrandom = "0.4"
 hmac = "0.13"
 pbkdf2 = { version = "0.13", features = ["hmac"] }
 sha1 = "0.11"
+# To compare files. `zip` brings the same version of `digest`.
+sha2 = "0.11"
 ggb-core = { path = "../core" }
 ggb-platform = { path = "../platform" }
 ggb-service = { path = "../service" }

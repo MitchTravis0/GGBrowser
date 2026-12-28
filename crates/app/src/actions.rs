@@ -82,6 +82,14 @@ impl Problem {
         }
     }
 
+    /// Such as "it has changed", for the middle of a sentence.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Other(error) => error.to_string(),
+            other => other.explain("it", "it"),
+        }
+    }
+
     /// The same once more. Errors of the system can't be copied, but their text can.
     pub(crate) fn again(&self) -> Self {
         match self {

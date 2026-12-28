@@ -12,6 +12,7 @@ use std::{env, fs};
 
 use ggb_app::folder::Browser;
 use ggb_app::search::{Answer, Found, Searcher, Source, Wanted};
+use ggb_app::twins::{Finder, Wish};
 use ggb_bench::follow::scan_folder;
 use ggb_core::{By, Order};
 use ggb_platform::Scan;
@@ -97,6 +98,39 @@ fn wait_for_notice(searcher: &Searcher, part: Option<&str>) {
         }
         assert!(start.elapsed() < Duration::from_secs(15), "instead of {part:?}: {notice:?}");
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// All groups, as the names of the files in them. The service makes the list, and the app compares.
+fn twins(source: Source, place: Option<PathBuf>, ready: usize) -> Vec<Vec<String>> {
+    let start = Instant::now();
+    // Changes take a moment until they are in the index.
+    loop {
+        let wish = Wish { place: place.clone(), smallest: 1 << 20, with_system: false };
+        let finder = Finder::start(wish, source.clone(), Default::default(), || {});
+        while !finder.progress().is_finished {
+            assert!(start.elapsed() < Duration::from_secs(20), "duplicates: never");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let progress = finder.progress();
+        assert!(progress.problem.is_none(), "{:?}", progress.problem);
+        let name = |twin: &ggb_app::twins::Twin| twin.path.file_name().unwrap().to_str().unwrap().to_owned();
+        let groups: Vec<Vec<_>> = finder.take().iter().map(|group| group.files.iter().map(name).collect()).collect();
+        if groups.len() == ready {
+            println!("duplicates: after {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            return groups;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{groups:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Three of the same size, of which two are the same.
+fn make_twins(folder: &Path) {
+    for (name, last) in [("twin a", 1), ("twin b", 1), ("twin c", 2)] {
+        let mut content = vec![7; 3 << 20];
+        *content.last_mut().unwrap() = last;
+        fs::write(folder.join(name), content).unwrap();
     }
 }
 
@@ -208,6 +242,15 @@ fn finds_real_files() {
     wait(&searcher, "a missing drive", |answer| {
         answer.error.as_ref().is_some_and(|why| why.contains("read this folder"))
     });
+
+    // Files with the same content.
+    fs::create_dir(file("app twins")).unwrap();
+    make_twins(&file("app twins"));
+    let source = Source::Service(test.pipe.clone());
+    assert_eq!(twins(source.clone(), Some(test.root.clone()), 1), [["twin a", "twin b"]]);
+    fs::remove_file(file("app twins").join("twin b")).unwrap();
+    assert!(twins(source, Some(test.root.clone()), 0).is_empty());
+    fs::remove_dir_all(file("app twins")).unwrap();
 
     searcher.ask(everywhere("size:huge"));
     let wrong = wait(&searcher, "wrong search", |answer| answer.error.is_some());

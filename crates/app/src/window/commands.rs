@@ -42,6 +42,7 @@ pub enum Do {
     Grid,
     Preview,
     Space,
+    Twins,
     Largest,
     SaveSearch,
     Heat,
@@ -61,7 +62,7 @@ pub enum Do {
     Help,
 }
 
-const ALL: [(Do, &str, &str); 54] = [
+const ALL: [(Do, &str, &str); 55] = [
     (Do::Open, "Open", "Enter"),
     (Do::OpenOutside, "Open with its usual program", ""),
     (Do::OpenWith, "Open with…", ""),
@@ -99,6 +100,7 @@ const ALL: [(Do, &str, &str); 54] = [
     (Do::Grid, "Show as grid or list", "Ctrl+G"),
     (Do::Preview, "Preview, on or off", "Ctrl+P"),
     (Do::Space, "Show what takes space, or the files", "F7"),
+    (Do::Twins, "Find duplicate files here, or go back", "F8"),
     (Do::Largest, "Find the largest files here", ""),
     (Do::SaveSearch, "Save, rename or remove this search…", "Ctrl+S"),
     (Do::Heat, "Color the map by file size, or by type", ""),
@@ -133,12 +135,12 @@ const MENU: [&[Do]; 7] = [
 const EMPTY_MENU: [&[Do]; 4] = [
     &[Do::NewFolder, Do::Paste, Do::ExtractAll],
     &[Do::SelectAll, Do::Refresh],
-    &[Do::Space, Do::Pin, Do::CopyPath, Do::Terminal],
+    &[Do::Space, Do::Twins, Do::Pin, Do::CopyPath, Do::Terminal],
     &[Do::Properties],
 ];
 
 /// Those that work everywhere, with their keys.
-const KEYS: [(Modifiers, Key, Do); 15] = [
+const KEYS: [(Modifiers, Key, Do); 16] = [
     (Modifiers::ALT, Key::Enter, Do::Properties),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C, Do::CopyPath),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N, Do::NewFolder),
@@ -152,6 +154,7 @@ const KEYS: [(Modifiers, Key, Do); 15] = [
     (Modifiers::NONE, Key::F5, Do::Refresh),
     (Modifiers::NONE, Key::F6, Do::OtherSide),
     (Modifiers::NONE, Key::F7, Do::Space),
+    (Modifiers::NONE, Key::F8, Do::Twins),
     (Modifiers::COMMAND, Key::D, Do::Pin),
     (Modifiers::COMMAND, Key::S, Do::SaveSearch),
 ];
@@ -175,6 +178,9 @@ pub(super) fn about(action: Do) -> (&'static str, &'static str) {
 
 impl Window {
     pub fn can(&self, action: Do) -> bool {
+        if let Some(can) = self.twins_can(action) {
+            return can;
+        }
         let is_top = !self.asked.is_search() && self.place.is_none();
         let is_free = !self.actions.busy();
         let some = !self.selection.is_empty() && !is_top;
@@ -210,7 +216,7 @@ impl Window {
             Do::Forward => !self.forward.is_empty(),
             Do::Up => self.place.is_some(),
             Do::Pin => self.place.is_some() && !is_inside,
-            Do::Space => !is_inside,
+            Do::Space | Do::Twins => !is_inside,
             Do::SaveSearch => self.asked.is_search(),
             Do::CloseTab | Do::NextTab => self.tabs.len() > 1,
             Do::OtherSide => self.other.is_some(),
@@ -250,6 +256,7 @@ impl Window {
             | Do::Pin
             | Do::PinThis
             | Do::Space
+            | Do::Twins
                 if self.may_be_inside() =>
             {
                 Some("This doesn't work in an archive. Extract it first.")
@@ -265,6 +272,10 @@ impl Window {
             return;
         }
         if !self.can(action) {
+            return;
+        }
+        if self.run_in_twins(action, ctx) {
+            ctx.request_repaint();
             return;
         }
         match action {
@@ -327,6 +338,7 @@ impl Window {
             }
             Do::Preview => self.settings.edit(Edit::Preview(!self.settings.has_preview())),
             Do::Space => self.change_space(),
+            Do::Twins => self.change_twins(ctx),
             Do::Largest => self.find_largest(),
             Do::SaveSearch => self.save_search(self.asked.clone()),
             Do::Heat => self.settings.edit(Edit::Heat(!self.settings.is_heat())),
@@ -375,6 +387,8 @@ impl Window {
         } else if let Some(page) = name.strip_prefix("guide ") {
             self.open_guide();
             self.guide = self.guide.take().map(|guide| guide.at(page.parse().ok()));
+        } else if name == "tick duplicates" {
+            self.tick_for_picture();
         } else if name == "All actions" {
             self.finder = Some(Finder::default());
         } else if let Some((action, ..)) = ALL.iter().find(|(_, one, _)| *one == name) {

@@ -76,6 +76,12 @@ fn assert_space(live: &Live, visible: &Visible, rng: &mut Rng) {
                 }
             }
         }
+        let large: BTreeSet<_> =
+            below.iter().filter(|&&id| id != at && !index.is_dir(id) && index.size(id) > 9).copied().collect();
+        let got = index.sizes_below(at, Some(visible), 10);
+        assert!(
+            got.len() == large.len() && got.iter().all(|(size, id)| large.contains(id) && *size == index.size(*id))
+        );
         let all = live.space(at, visible, usize::MAX - 1, usize::MAX);
         assert_eq!((all[0].size, all[0].used, all[0].files), (size.0, size.1, files));
         let mut inside = BTreeMap::<u32, (u64, u64, u64)>::new();

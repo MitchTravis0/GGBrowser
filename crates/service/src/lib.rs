@@ -11,6 +11,7 @@ mod drive;
 #[cfg(windows)]
 #[path = "windows/host.rs"]
 pub mod host;
+mod pages;
 #[cfg_attr(windows, path = "windows/pipe.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/pipe.rs")]
 mod pipe;

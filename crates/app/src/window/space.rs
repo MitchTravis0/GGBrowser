@@ -100,7 +100,7 @@ impl Window {
     pub(super) fn space_line(&mut self, ui: &mut Ui) {
         let colors = palette(ui);
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(GAP);
             ui.label(egui::RichText::new("What takes space").font(theme::strong(TEXT)).color(colors.ink));
             ui.add_space(8.0);
@@ -113,6 +113,11 @@ impl Window {
             if largest.clicked() {
                 largest.surrender_focus();
                 self.pending = Some(Do::Largest);
+            }
+            let twins = ui.button(egui::RichText::new("Find duplicate files").size(13.0)).on_hover_text("F8");
+            if twins.clicked() {
+                twins.surrender_focus();
+                self.pending = Some(Do::Twins);
             }
             ui.add_space(8.0);
             let is_heat = self.settings.is_heat();

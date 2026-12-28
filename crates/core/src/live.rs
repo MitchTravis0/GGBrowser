@@ -259,7 +259,7 @@ impl Live {
     }
 
     /// Whether a file has hard links.
-    pub(crate) fn has_more_names(&self, file: u64) -> bool {
+    pub fn has_more_names(&self, file: u64) -> bool {
         self.entries(file).nth(1).is_some()
     }
 

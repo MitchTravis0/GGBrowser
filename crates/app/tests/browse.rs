@@ -23,6 +23,7 @@ use ggb_app::pack::Format;
 use ggb_app::search::{Found, Source};
 use ggb_app::setup::{Answer, Installer, Progress, StandIn};
 use ggb_app::trash::{self, Chosen};
+use ggb_app::twins;
 use ggb_app::unfinished::List;
 use ggb_app::updates::{self, Package, Version};
 use ggb_app::window::guide::Tab;
@@ -164,7 +165,7 @@ impl User {
     }
 
     fn settle(&mut self) {
-        self.wait("a list", |window| window.shown().is_some() || !window.text.is_empty());
+        self.wait("a list", |window| window.shown().is_some() || !window.text.is_empty() || window.has_twins_open());
         self.frame(Vec::new());
     }
 
@@ -4411,4 +4412,211 @@ fn scrolling_the_keys() {
         assert!(start.elapsed() < Duration::from_secs(2), "it is at {:?}", user.see_text(last));
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Only one window at a time may delete duplicates, and these share the place for such notes.
+static DELETES_TWINS: Mutex<()> = Mutex::new(());
+
+/// Two copies of a large file, three of a small one, and files that only have the same size.
+fn make_twins(root: &Path) {
+    for name in ["old", "new", "new/deep"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let large = vec![b'l'; 3 << 20];
+    let mut other = large.clone();
+    other[2 << 20] = b'o';
+    let small = vec![b's'; 1500 << 10];
+    let files = [
+        ("old/large.bin", &large),
+        ("new/large copy.bin", &large),
+        ("new/other.bin", &other),
+        ("old/small.bin", &small),
+        ("new/small.bin", &small),
+        ("new/deep/small.bin", &small),
+        ("old/tiny.txt", &b"tiny".to_vec()),
+        ("new/tiny.txt", &b"tiny".to_vec()),
+    ];
+    for (name, content) in files {
+        fs::write(root.join(name), content).unwrap();
+        let file = fs::File::options().write(true).open(root.join(name)).unwrap();
+        let age = Duration::from_secs(if name.starts_with("old") { 90_000 } else { 1000 });
+        file.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+}
+
+/// How many copies there are, and which files are ticked.
+fn twins_of(window: &mut Window) -> (Vec<usize>, Vec<String>) {
+    let list = window.twins().unwrap();
+    let (mut groups, mut ticked) = (Vec::new(), Vec::new());
+    for row in list.rows().to_vec() {
+        match row {
+            twins::list::Row::Group(group) => groups.push(list.about(group).0),
+            twins::list::Row::File(group, at) if list.is_ticked(group, at) => {
+                let path = &list.file(group, at).path;
+                let parent = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+                ticked.push(format!("{parent}/{}", path.file_name().unwrap().to_str().unwrap()));
+            }
+            twins::list::Row::File(..) => {}
+        }
+    }
+    ticked.sort();
+    (groups, ticked)
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn duplicates() {
+    let _alone = DELETES_TWINS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let folder = Folder::new("twins");
+    let root = folder.0.clone();
+    make_twins(&root);
+    let mut user = User::new(Some(root.clone()));
+    user.press(Key::ArrowDown, NONE);
+    assert_eq!(user.selected().as_deref(), Some("new"));
+    user.press(Key::F8, NONE);
+    assert!(user.window.has_twins_open());
+    user.wait("all duplicates", |window| window.has_all_twins());
+    // Largest gain first, nothing ticked, and the small ones left out.
+    assert_eq!(twins_of(&mut user.window), (vec![2, 3], vec![]));
+    assert_eq!(user.window.status(), "2 groups of duplicates, 5.9 MB can be freed.");
+    user.find_text("2 copies, 3.0 MB each, 3.0 MB can be freed");
+
+    // Nothing that is about the covered list works, though something is selected there.
+    assert!(user.window.selected().is_none());
+    for action in [Do::Rename, Do::Cut, Do::Copy, Do::Paste, Do::NewFolder, Do::Compress, Do::Properties, Do::Delete] {
+        assert!(!user.window.can(action));
+    }
+    user.press(Key::Delete, NONE);
+    assert!(user.window.status().starts_with("Tick the copies"), "{}", user.window.status());
+    user.press(Key::F2, NONE);
+    user.frame(vec![Event::Cut]);
+    user.settle();
+    assert!(root.join("new").exists() && user.window.has_twins_open());
+
+    // By key, holding Space ticks once. The last copy can't be ticked.
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::ArrowDown, NONE);
+    let space = |repeat, pressed| {
+        let key = Event::Key { key: Key::Space, physical_key: None, pressed, repeat, modifiers: NONE };
+        if pressed { vec![key, Event::Text(" ".into())] } else { vec![key] }
+    };
+    for (repeat, pressed) in [(false, true), (true, true), (true, true), (false, false)] {
+        user.frame(space(repeat, pressed));
+    }
+    assert_eq!((twins_of(&mut user.window).1.len(), &*user.window.text), (1, ""));
+    user.press(Key::ArrowDown, NONE);
+    user.frame(space(false, true));
+    assert_eq!(twins_of(&mut user.window).1.len(), 1);
+    assert!(user.window.status().starts_with("One copy always has to stay"), "{}", user.window.status());
+    user.find_text("Stays");
+
+    // All but the oldest, from the menu.
+    user.click_text("Tick all but one");
+    user.click_text("The oldest");
+    let all = vec!["deep/small.bin".to_owned(), "new/large copy.bin".into(), "new/small.bin".into()];
+    assert_eq!(twins_of(&mut user.window).1, all);
+    // The two newest small ones have nearly the same date, so take one that fits for sure.
+    user.press(Key::Delete, NONE);
+    user.wait("the trash", |window| window.status().starts_with("Moved"));
+    assert!(user.window.status().ends_with("is emptied."), "{}", user.window.status());
+    user.wait("no groups", |window| window.shown().is_none() && !window.status().contains("copies"));
+    let start = Instant::now();
+    while !twins_of(&mut user.window).0.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        user.frame(Vec::new());
+    }
+    assert!(root.join("old/large.bin").exists() && root.join("old/small.bin").exists());
+    assert!(!root.join("new/large copy.bin").exists() && !root.join("new/deep/small.bin").exists());
+    assert_eq!(common::trashed(&root).len(), 3);
+
+    // Undoing brings them back, also here.
+    user.press(Key::Z, Modifiers::COMMAND);
+    user.wait("the files", |window| window.status().starts_with("Restored") || window.status().contains("back"));
+    let start = Instant::now();
+    while twins_of(&mut user.window).0 != [2, 3] {
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", twins_of(&mut user.window));
+        user.frame(Vec::new());
+    }
+    assert!(root.join("new/large copy.bin").exists());
+
+    // Showing one in its folder, and back to the same list.
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::ArrowDown, NONE);
+    user.press(Key::Enter, Modifiers::COMMAND);
+    user.wait("its folder", |window| window.shown().is_some());
+    assert_eq!(user.window.place().map(|place| place.parent() == Some(&root)), Some(true));
+    assert!(user.selected().unwrap().starts_with("large"));
+    // The app itself renamed it, so it stays in its group.
+    user.press(Key::F2, NONE);
+    user.new_name("renamed.bin");
+    user.press(Key::Enter, NONE);
+    user.wait("the new name", |window| window.status().starts_with("Renamed"));
+    user.press(Key::F8, NONE);
+    user.find_text("renamed.bin");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        user.frame(Vec::new());
+    }
+    assert_eq!(twins_of(&mut user.window).0, [2, 3]);
+    // Another program changes one, and the list notices when it is opened again.
+    let renamed = user.window.selected_twin_path().unwrap();
+    user.press(Key::Enter, Modifiers::COMMAND);
+    fs::write(&renamed, "other").unwrap();
+    user.press(Key::F8, NONE);
+    let start = Instant::now();
+    while twins_of(&mut user.window).0 != [3] {
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", twins_of(&mut user.window));
+        user.frame(Vec::new());
+    }
+    // Typing starts a search. After that the list is still there, but closing it keeps nothing.
+    user.type_text("x");
+    assert!(!user.window.has_twins_open() && user.window.twins().is_some());
+    user.press(Key::Escape, NONE);
+    user.window.open(Some(root.clone()), None);
+    user.settle();
+    user.press(Key::F8, NONE);
+    assert_eq!(twins_of(&mut user.window).0, [3]);
+    user.press(Key::Escape, NONE);
+    assert!(user.window.twins().is_none() && user.window.shown().is_some());
+}
+
+/// Shift+Delete asks first, and reads both files again.
+#[test]
+#[cfg_attr(windows, ignore = "needs GGB_BROWSE_FOLDER")]
+fn duplicates_for_good() {
+    let _alone = DELETES_TWINS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let folder = Folder::new("twins-good");
+    let root = folder.0.clone();
+    make_twins(&root);
+    let mut user = User::new(Some(root.clone()));
+    user.press(Key::F8, NONE);
+    user.wait("all duplicates", |window| window.has_all_twins());
+    user.window.twins().unwrap().tick_all_but(&twins::list::Keep::In(root.join("old")));
+    assert_eq!(twins_of(&mut user.window).1.len(), 3);
+    // Changed in a way that the size and date don't show.
+    let changed = root.join("new/large copy.bin");
+    let date = fs::metadata(&changed).unwrap().modified().unwrap();
+    let mut content = fs::read(&changed).unwrap();
+    content[1 << 20] = b'?';
+    fs::write(&changed, content).unwrap();
+    fs::File::options().write(true).open(&changed).unwrap().set_modified(date).unwrap();
+    user.frame(vec![Event::Key {
+        key: Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    }]);
+    user.wait("the question", |window| window.destroying().is_some());
+    // Before that, the button does nothing.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(root.join("new/small.bin").exists());
+    user.click_text("Delete permanently");
+    let start = Instant::now();
+    while root.join("new/small.bin").exists() || root.join("new/deep/small.bin").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "{}", user.window.status());
+        user.frame(Vec::new());
+    }
+    assert!(changed.exists() && root.join("old/large.bin").exists() && root.join("old/small.bin").exists());
+    assert!(common::trashed(&root).is_empty());
 }

@@ -122,7 +122,7 @@ fn step(at: usize) -> Step {
                    file it is.",
             lines: vec![
                 (key(Do::Space), "Show the map, or the files again"),
-                (key(Do::SortSize), "Sort the list by size"),
+                (key(Do::Twins), "Find duplicate files, and keep one of each"),
             ],
             marks: &[Mark::Button(Icon::Space)],
         },
@@ -217,6 +217,7 @@ const GROUPS: [(&str, &[Line]); 9] = [
             Action(Do::Grid),
             Action(Do::Preview),
             Action(Do::Space),
+            Action(Do::Twins),
             Action(Do::SortName),
             Action(Do::SortSize),
             Action(Do::SortDate),
